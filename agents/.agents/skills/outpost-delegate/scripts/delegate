@@ -7,6 +7,12 @@ set -euo pipefail
 HOST=outpost
 ROOT=/home/outpost/code
 WAIT=$(cd "$(dirname "$0")" && pwd)/wait.lua
+# Each worker runs in a cgroup of its own. systemd-oomd kills a whole cgroup,
+# so a worker sharing its backend's took every other worker down with it. Over
+# the cap the kernel kills the worker's largest process, its tsc or vitest, and
+# OOMPolicy=continue keeps the worker running.
+CAP=(systemd-run --user --scope --quiet --collect
+  -p MemoryMax=10G -p MemorySwapMax=0 -p OOMPolicy=continue --)
 
 usage() {
   cat >&2 <<'EOF'
@@ -81,7 +87,7 @@ rex_await() {
 rex_launch() {
   local task=$1 cwd=$2 prompt=$3
   shift 3
-  rx new "$task" -c "$cwd" -- "$@" "$prompt" >/dev/null || die "failed at rex new"
+  rx new "$task" -c "$cwd" -- "${CAP[@]}" "$@" "$prompt" >/dev/null || die "failed at rex new"
   # Claude reports idle before it takes up the prompt, so idle doesn't count as
   # started. Startup hooks hold a new agent briefly; a trust prompt holds it
   # until the timeout.
@@ -143,7 +149,7 @@ hc_launch() {
   [ "$1" != codex ] || set -- "$@" --no-daemon
   # No parent: the coordinator's terminal is not the worker's owner, and the
   # worker must outlive this script.
-  hcx run --json --on "$HOST" --bg --no-parent --name "$task" --cwd "$cwd" "$@" "$prompt" >/dev/null ||
+  hcx run --json --on "$HOST" --bg --no-parent --name "$task" --cwd "$cwd" "${CAP[@]}" "$@" "$prompt" >/dev/null ||
     die "failed at hc run"
   hc_await "$task" 30 working,blocked,done,error || rc=$?
   [ "$rc" -ne 124 ] || die "$task reported nothing within 30s; look with: delegate read $task"
@@ -183,7 +189,7 @@ rm -f "$w/exit"
 cd "$cwd"
 setsid nohup bash -c "\"\$@\" >>\"\$0/log\" 2>&1 </dev/null; echo \$? >\"\$0/exit\"" "$w" "$@" >/dev/null 2>&1 </dev/null &
 echo $! >"$w/pid"
-' "$@"
+' "$1" "$2" "${CAP[@]}" "${@:3}"
 }
 
 # Prints the worker's status once it settles or $2 seconds pass, when it is
