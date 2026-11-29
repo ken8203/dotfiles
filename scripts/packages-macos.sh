@@ -20,3 +20,17 @@ elif command -v npm >/dev/null 2>&1; then
 else
   echo "Skipping agent-desktop: npm not found, install a Node version with fnm first" >&2
 fi
+
+# Helix Mono has no Homebrew cask.
+if ! ls "$HOME/Library/Fonts"/HelixMono-*.ttf >/dev/null 2>&1; then
+  echo "Installing Helix Mono..."
+  tmp="$(mktemp -d)"
+  curl -fsSL -o "$tmp/helix-mono.zip" https://github.com/HelixDB/helix-mono/releases/download/v1.0/HelixMono-1.0.zip
+  unzip -q "$tmp/helix-mono.zip" -d "$tmp"
+  cp "$tmp"/HelixMono/ttf/*.ttf "$HOME/Library/Fonts/"
+  rm -rf "$tmp"
+fi
+
+# Rex keeps its terminal font in app defaults rather than init.lua.
+defaults write com.superlogical.rex Workspace.terminalFontName -string "Helix Mono"
+defaults write com.superlogical.rex Workspace.terminalFallbackFontNames -array "Noto Sans CJK TC"

@@ -135,6 +135,7 @@ install its Claude Code and Codex plugin; the Rex action that floats its panel
 ## Stack
 
 - Terminal: [Ghostty](https://ghostty.org/), [Herdr](https://herdr.dev/), [Rex](https://www.superlogical.com/rex)
+- Font: [Helix Mono](https://helixdb.github.io/helix-mono/) in Rex, [Geist Mono](https://vercel.com/font) in Ghostty, Noto Sans CJK TC for CJK
 - Shell: zsh
 - Editor: vim
 - Prompt: [Starship](https://starship.rs/)
