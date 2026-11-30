@@ -29,6 +29,7 @@
   - `/simplify`（沒有才改用 `/simplify-review`）：有實質 code 改動時跑
   - `/code-review`（Codex 用 `/review`）：邏輯複雜、容易藏 bug 時跑
   - `/security-review`：碰到 auth、權限、外部輸入或 secret 時跑
+- 處理 review findings（`/code-review`、verifier、bot 或 PR comment）時只修 blocking 的：錯誤行為、資料遺失、安全漏洞、build／test 壞掉；nit、風格偏好、假設性 edge case、「可以更好」的建議直接略過，也不要為了它們再跑一輪 review。略過的在回報時一行帶過
 - PR description 要寫清楚 Motivation 與解決了什麼問題
 
 ## Outpost 分工
