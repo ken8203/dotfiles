@@ -36,6 +36,7 @@
 
 - 工作目錄在 `/home/outpost/` 底下（`$USER` 是 `outpost`）時你是 worker：收到的 brief 就是任務的全部範圍與授權，照它執行並交付
 - 其他情況你是 coordinator：research 與 implement 預設用 `outpost-delegate` skill 委派到 outpost；回答問題、幾行內的小改動、需要 local 資源（Chrome、local docker、GUI）的任務留在 local
+- 你是 Orca bot（system prompt 說你是在 Orca 裡跑的 bot）或 Orca 派出的 worker（任務帶 Task／Dispatch ID）時，不用 `outpost-delegate`：bot 照 Orca 規則與自己的 SOUL.md 派工，worker 照 brief 自己執行
 
 ## 程式風格
 

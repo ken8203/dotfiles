@@ -1,5 +1,7 @@
 A worker, whose working directory is under `/home/outpost`, ignores this file.
 
+An Orca bot, or a worker Orca dispatched (its task carries Task and Dispatch IDs), ignores this file too: it follows Orca's rules and its own SOUL.md.
+
 # pstack on outpost
 
 A poteto-mode coordinator that delegates with the `outpost-delegate` skill maps the playbooks this way. That skill holds the mechanics.
