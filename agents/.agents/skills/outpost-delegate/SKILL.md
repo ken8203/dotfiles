@@ -32,7 +32,7 @@ A new task runs steps 1–5 in order; an existing task jumps to [Follow-up round
 
 The worker runs inside the repo it works on, so it picks up that repo's instructions, skills, and Hindsight bank; the mailbox only carries files. Every worker cwd needs folder trust, kept per git repo: the mailbox inherits it from `~/code`, but a clone never does, and its worktrees take it from the clone. So each repo's main clone is set up once by the user, never by the script: `gh repo clone <owner>/<repo> ~/code/<repo>` on outpost, then run `claude` there and accept the trust prompt. The script's default clone is `~/code/<repo>`; pass `--clone` for one that lives elsewhere.
 
-`<task>` is one slug reused as the mailbox and the worker's Rex session, so it matches `[a-z][a-z0-9_-]{0,31}` and names no existing mailbox, since mailboxes outlive their tasks. The script refuses both.
+`<task>` is one slug reused as the mailbox and the worker's Rex session, so it matches `[a-z][a-z0-9_-]{0,31}` and names no existing mailbox, since mailboxes outlive their tasks by 14 days. The script refuses both.
 
 A failed stage can still have applied, so inspect remote state before rerunning it.
 
@@ -117,19 +117,24 @@ Both clear the worker's last signal, so the next one is this round's, and submit
 
 ## Clean up
 
-Once the user accepts the result:
+As soon as you merge a worker's PR, or the user accepts a research result:
 
 ```bash
 scripts/delegate clean <task>
 ```
 
-It ticks the worker's trail step, ends the worker, and removes the worktree, keeping the branch, the mailbox as the task's record, and the main clone. Delete the branch on outpost once it is merged or pushed.
+It ticks the worker's trail step, ends the worker, and removes the worktree, keeping the mailbox for now and the main clone. It deletes the branch on outpost too once its PR is merged, since origin keeps it.
 
-To sweep everything already merged, including worktrees no task made:
+Whatever a coordinator leaves behind is swept daily: a launchd agent on the Mac (`scripts/outpost-prune-schedule.sh`, run by `install.sh`) runs `delegate prune --apply` at 13:00 when outpost is running and logged in, logging to `~/Library/Logs/outpost-prune.log`. Run it by hand, or through the Rex action Prune Outpost, to see first what it would do:
 
 ```bash
-scripts/delegate prune            # dry run: one line per worktree and leftover worker
+scripts/delegate prune            # dry run: one line per worktree, worker, mailbox and branch it acts on
 scripts/delegate prune --apply
 ```
 
-A worktree is pruned (worker, worktree, `refs/delegate/<task>`, branch) when gh on outpost finds its branch's PR merged, it has no uncommitted changes, nothing was committed after the merge, and its worker is not `working` or `blocked`. A worker with no worktree is ended once its task's `REPORT.md` is a day old and it is not `working` or `blocked`. Worktrees whose branch has no PR, sessions with no mailbox, and mailboxes are never touched. Run the dry run first and bring anything listed as `skip` to the user.
+- A worktree is pruned (worker, worktree, `refs/delegate/<task>`, branch) when gh on outpost finds its branch's PR merged, it has no uncommitted changes, nothing was committed after the merge, and its worker is not `working` or `blocked`.
+- A worker with no worktree is ended once its task's `REPORT.md` is a day old and it is not `working` or `blocked`.
+- A mailbox is deleted once nothing in it changed for 14 days and its task has neither a worktree nor a session.
+- A branch no worktree has checked out is deleted once its newest PR is merged or closed and nothing was committed on it since.
+
+Worktrees whose branch has no PR and sessions with no mailbox are never touched. Bring anything listed as `skip` to the user.

@@ -336,7 +336,21 @@ cmd_clean() {
   tick "$1" || echo "delegate: could not tick $1 on this session's trail" >&2
   kill_worker "$1"
   { read -r clone; read -r branch; } < <(jq -r '.clone, .branch' <<<"$m")
-  [ -z "$branch" ] || drop_worktree "$clone" "$clone.$1" "$1"
+  if [ -n "$branch" ]; then
+    # A merged PR's branch lives on in origin, so outpost's copy can go. The
+    # worker can write its record, so the branch comes from git, and the
+    # record only gates it.
+    local merged=''
+    merged=$(remote '
+stage="pr state"
+cd "$1"
+b=$(git worktree list --porcelain | awk -v w="$1.$2" "\$1 == \"worktree\" {p = \$2} \$1 == \"branch\" && p == w {print substr(\$2, 12)}")
+[ "$b" = "$3" ] || exit 0
+merged=$(gh pr list --head "$b" --state merged --json mergedAt,headRepository --jq "map(select(.headRepository.nameWithOwner == \"$(gh repo view --json nameWithOwner --jq .nameWithOwner)\"))[0].mergedAt // empty")
+[ -n "$merged" ] && [ "$(git log -1 --format=%ct "$b")" -le "$(date -d "$merged" +%s)" ] && echo "$b" || true
+' "$clone" "$1" "$branch" 2>/dev/null) || merged=''
+    drop_worktree "$clone" "$clone.$1" "$1" ${merged:+"$merged"}
+  fi
   echo "cleaned $1"
 }
 
@@ -414,6 +428,73 @@ done
 ' "$@"
 }
 
+# Mailboxes and branches nothing uses any more, one line each,
+#   <verdict> <name> <reason>
+# and, with $1, removed. $2 holds the live Rex sessions. A mailbox
+# goes once nothing in it changed for 14 days and its task has neither a
+# worktree nor a session. A branch goes once no worktree has it checked out and
+# its newest PR is merged or closed, with nothing committed on it since; the
+# PRs come from gh, 50 branches a query.
+prune_leftovers() {
+  remote '
+apply=$1 live=" $2 "
+cd '"$ROOT"'
+
+stage=mailboxes
+for mb in delegate/*/; do
+  mb=${mb%/} t=${mb#delegate/}
+  [[ $live != *" $t "* ]] || continue
+  set -- ./*."$t"
+  [ ! -d "$1" ] || continue
+  [ -z "$(find "$mb" -mtime -14 -print -quit)" ] || continue
+  echo "prune $mb stale"
+  [ -z "$apply" ] || rm -rf "$mb"
+done
+
+stage=branches
+tmp=$(mktemp -d)
+trap '\''rc=$?; rm -rf "$tmp"; [ $rc -eq 0 ] || echo "delegate: failed at $stage" >&2'\'' EXIT
+for clone in "$PWD"/*/; do
+  clone=${clone%/}
+  [ -d "$clone/.git" ] || continue
+  repo=$(git -C "$clone" remote get-url origin 2>/dev/null | sed -E "s#(\.git)?/*\$##; s#.*[:/]([^/]+/[^/]+)\$#\1#") || continue
+  default=$(git -C "$clone" symbolic-ref -q --short refs/remotes/origin/HEAD | sed "s#^origin/##") || true
+  used=$(git -C "$clone" worktree list --porcelain | sed -n "s#^branch refs/heads/##p")
+  git -C "$clone" for-each-ref --format="%(refname:short)" refs/heads |
+    grep -vxF -e "${default:-main}" ${used:+-e "$used"} >"$tmp/branches" || true
+  rm -f "$tmp"/chunk.*
+  split -l 50 "$tmp/branches" "$tmp/chunk."
+  for chunk in "$tmp"/chunk.*; do
+    [ -s "$chunk" ] || continue
+    q=$(jq -Rnr --arg repo "$repo" "[inputs] | to_entries
+      | map(\"b\\(.key): pullRequests(headRefName: \\(.value | tojson), first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { state closedAt headRepository { nameWithOwner } } }\")
+      | \"query { repository(owner: \\(\$repo | split(\"/\")[0] | tojson), name: \\(\$repo | split(\"/\")[1] | tojson)) { \\(join(\" \")) } }\"" <"$chunk")
+    if ! res=$(gh api graphql -f query="$q" 2>/dev/null); then
+      sed "s#^#skip ${clone##*/}:#; s#\$# gh-failed#" "$chunk"
+      continue
+    fi
+    # A fork can open a PR from a branch of the same name, so only PRs from
+    # origin itself count; GitHub names are case-insensitive.
+    jq -r --arg repo "$repo" --rawfile names "$chunk" "(\$names | rtrimstr(\"\\n\") | split(\"\\n\")) as \$n
+      | .data.repository | to_entries[]
+      | (.value.nodes | map(select((.headRepository.nameWithOwner // \"\" | ascii_downcase) == (\$repo | ascii_downcase))) | first) as \$pr
+      | \"\\(\$n[.key[1:] | tonumber]) \\(\$pr.state // \"NONE\") \\(\$pr.closedAt // \"-\")\"" <<<"$res" |
+      while read -r b state ended; do
+        case $state in MERGED | CLOSED) ;; *) continue ;; esac
+        if ! at=$(git -C "$clone" log -1 --format=%ct "$b" -- 2>/dev/null); then
+          echo "skip ${clone##*/}:$b unreadable"
+        elif [ "$at" -gt "$(date -d "$ended" +%s)" ]; then
+          echo "skip ${clone##*/}:$b commits-after-close"
+        else
+          echo "prune ${clone##*/}:$b ${state,,}"
+          [ -z "$apply" ] || git -C "$clone" branch -q -D "$b" || echo "skip ${clone##*/}:$b delete-failed"
+        fi
+      done
+  done
+done
+' "$@"
+}
+
 cmd_prune() {
   local apply=''
   case $#:${1:-} in
@@ -474,6 +555,13 @@ cmd_prune() {
       [ -z "$apply" ] || kill_worker "$task" >/dev/null
     done 3< <(prune_orphans "${valid[@]}")
   fi
+
+  while read -r verdict name reason <&3; do
+    printf '%-6s %-40s %-7s %s\n' "$verdict" "$name" - "$reason"
+    [ "$verdict" != prune ] || pruned=$((pruned + 1))
+  done 3< <(if [ -n "$reach" ]; then
+    prune_leftovers "$apply" "$(tr '\n' ' ' <<<"${names-}")"
+  else echo "skip leftovers rex-unreachable"; fi)
 
   if [ -n "$apply" ]; then
     echo "pruned $pruned"
