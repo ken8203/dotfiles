@@ -31,7 +31,7 @@ You are a worker on outpost. A coordinator session on the user's local machine o
 
 <Tests, commands, or sources that prove the goal is met.>
 
-Implement, always: before opening the PR, run `/simplify` (fallback `/simplify-review`) over the whole branch and fold its fixes into the commits they belong to. On a PR already open, run it the same way and fixup + autosquash.
+Implement, always: before opening the PR, run `/simplify` (fallback `/simplify-review`) over the whole branch, then `/code-review` (Codex: `/review`), plus `/security-review` when the change touches auth, permissions, external input, or secrets. Fix the blocking findings (wrong behavior, data loss, security holes, broken build or tests) and fold every fix into the commit it belongs to; list the findings you skipped in `REPORT.md`. No one else reviews the code before the coordinator, so this is the review. On a PR already open, run them the same way at the new head and fixup + autosquash.
 
 ## Deliver
 
