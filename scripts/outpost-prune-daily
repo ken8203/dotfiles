@@ -3,6 +3,8 @@
 # on outpost. It skips a day when that would need a login or a running instance,
 # since nothing here may prompt.
 source ~/.paths
+# Rex puts its CLI on PATH only in its own terminals.
+path=("$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS" $path)
 date
 for app in outpost-api.dcard.io outpost-ssh.dcard.io; do
   cloudflared access token --app "https://$app" >/dev/null 2>&1 || { echo "skip: no login to $app"; exit 0; }
