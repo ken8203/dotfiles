@@ -5,7 +5,9 @@ description: Delegate a research or implementation task to a worker on outpost. 
 
 The local session is the **coordinator**; an agent on outpost is the **worker**. Each worker is a Rex session `<task>` on outpost's Rex server, the Rex host `outpost`, which the Mac reaches over the tailnet. The user follows workers there in the Rex app, where a worker's signal shows on its session. When Rex on outpost is unreachable, run `outpost-up`, a zsh function; if the instance itself is stopped or released, hand back to the user, since claiming an instance is their call.
 
-The worker tells the coordinator where it stands with **signals**: Rex program status records it writes to its own terminal with `signal` (`done`, `partial`, or `blocked` with a question). The coordinator learns of them through one `delegate watch`, not by reading files.
+The worker tells the coordinator where it stands with **signals**: Rex program status records it writes to its own terminal with `signal` (`done`, `partial`, or `blocked` with a question). The coordinator learns of them through one `cairn wait`, not by reading files.
+
+Workers belong to the coordinator's **cairn trail**: `start` puts each on the trail as a `worker outpost/<task>` step, which `cairn`, its panel and statusline show live, and starts a trail named after the task when the session is on none. The trail's worker steps are the only list of a coordinator's workers, so any session that runs `cairn use <trail>` takes them over: it waits on, replies to, and cleans them. `reply` notes the answer on the trail, and `clean` ticks the worker's step.
 
 Files carry content: every task has a **mailbox** on outpost holding the brief going out and the report coming back. Code travels over git: `outpost:<path>` is a normal ssh remote.
 
@@ -51,27 +53,27 @@ scripts/delegate start <task> --brief <local-dir> --model <model> --effort <effo
   [--repo <local-repo> [--clone <clone>] [--branch <branch> [--base <base>]]]
 ```
 
-`--branch` makes it an implement task on a worktree of the clone, based on `<base>` (default: `HEAD` of `<local-repo>`); `--repo` alone is research in the clone; neither is research in the mailbox. When pstack is installed on outpost, the launch prompt makes the worker a poteto-mode delegate and gives it the absolute path of the newest `poteto-mode/SKILL.md` there, which a Codex worker can read too. Done when it prints a `status`, normally `"working"`.
+Join the work's trail first (`cairn use <name>`) when one exists; otherwise the task's name becomes the trail's. `--branch` makes it an implement task on a worktree of the clone, based on `<base>` (default: `HEAD` of `<local-repo>`); `--repo` alone is research in the clone; neither is research in the mailbox. When pstack is installed on outpost, the launch prompt makes the worker a poteto-mode delegate and gives it the absolute path of the newest `poteto-mode/SKILL.md` there, which a Codex worker can read too. Done when it prints a `status`, normally `"working"`.
 
 Failed at `check` with no main clone or an untrusted one: hand the one-time setup above to the user. Reported no state within 30s: the worker is held at startup; look with `scripts/delegate read <task>` and bring it to the user. Rex unreachable: run `outpost-up`.
 
-## 4. Watch
+## 4. Wait
 
 ```bash
-scripts/delegate watch [--for <seconds>]
+cairn wait [--for <seconds>]
 ```
 
-One watch covers every worker this coordinator's pane started, including ones started after it; another coordinator's workers are its own watch's. In Claude Code, run it with `run_in_background`, so the coordinator is woken on the first outcome and stays free to delegate more; once it is handled, start the watch again while any worker is still out. It reconnects on its own when Rex drops.
+`cairn wait` covers every unticked worker step on this session's trail, including ones added after it started. In Claude Code, run it with `run_in_background`, so the coordinator is woken on the first outcome and stays free to delegate more; once it is handled, run it again while any worker step is unticked. It keeps looking while Rex is unreachable, and fails at once when no worker step is left.
 
-It prints each outcome once, as one JSON line such as `{"task":"fix-login","status":"done","msg":"PR #12 green at 3f2a1c9"}`:
+It prints each outcome once, as one JSON line such as `{"worker":"outpost/fix-login","host":"outpost","name":"fix-login","status":"done","message":"https://github.com/acme/api/pull/12 @ 3f2a1c9: green"}`, and records it on the trail: the PR a `done` message starts with joins the trail, and a blocked worker's question becomes a note.
 
 | `status` | When | Next |
 |---|---|---|
 | `done` | the worker signalled done | step 5 |
 | `partial` | the worker signalled it finished only part | read `REPORT.md`'s open questions and bring them to the user |
-| `blocked` | the worker signalled a question, in `msg` | answer it yourself when the brief's decisions settle it, else bring it to the user; send the answer with `reply` |
-| `permission` | the agent's own approval UI holds it | read it and bring it to the user |
-| `exited` | the agent quit or crashed | read it and decide |
+| `blocked`, `kind` `question` | the worker signalled a question, in `message` | answer it yourself when the brief's decisions settle it, else bring it to the user; send the answer with `reply` |
+| `blocked`, other `kind` | the agent's own approval UI has held it for 30 seconds | read it and bring it to the user |
+| `error`, `exited`, `gone` | the agent errored, quit or crashed, or its session is gone | read it and decide |
 | `stalled` | the agent's turn ended 15 minutes ago with no signal | read it and decide |
 
 A worker idles while its background shells run, such as a CI watch, and wakes when they finish, so an idle worker only counts as stalled after those 15 minutes. Read any worker's screen with `scripts/delegate read <task>`.
@@ -121,7 +123,7 @@ Once the user accepts the result:
 scripts/delegate clean <task>
 ```
 
-It ends the worker and removes the worktree, keeping the branch, the mailbox as the task's record, and the main clone. Delete the branch on outpost once it is merged or pushed.
+It ticks the worker's trail step, ends the worker, and removes the worktree, keeping the branch, the mailbox as the task's record, and the main clone. Delete the branch on outpost once it is merged or pushed.
 
 To sweep everything already merged, including worktrees no task made:
 

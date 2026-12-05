@@ -7,13 +7,6 @@ set -euo pipefail
 HOST=outpost
 ROOT=/home/outpost/code
 DIR=$(cd "$(dirname "$0")" && pwd)
-# Workers are labelled with their coordinator's pane, so each coordinator
-# watches only its own.
-OWNER=delegate-$(printf %s "${REX_BLOCK:-any}" | shasum | cut -c1-8)
-SEEN=${XDG_STATE_HOME:-$HOME/.local/state}/outpost-delegate/seen-$HOST-${OWNER#delegate-}.json
-# A worker idles while its background shells run, such as a CI watch, and
-# wakes when they finish.
-STALL_AFTER=$((15 * 60))
 # Each worker runs in a cgroup of its own. systemd-oomd kills a whole cgroup,
 # so a worker sharing its backend's took every other worker down with it. Over
 # the cap the kernel kills the worker's largest process, its tsc or vitest, and
@@ -27,7 +20,6 @@ usage() {
 usage:
   delegate start <task> --brief <dir> --model <m> --effort <e> [--kind claude|codex]
                  [--repo <local-repo> [--clone <abs>] [--branch <b> [--base <rev>]]]
-  delegate watch [--for <seconds>]
   delegate read <task>
   delegate followup <task> <review-file>
   delegate reply <task> <text>
@@ -59,6 +51,27 @@ meta() {
   remote 'stage="read task"; cat '"$ROOT"'/delegate/"$1"/.task.json' "$1"
 }
 
+# The coordinator's cairn trail: its worker steps are the coordinator's
+# workers, which `cairn wait` watches. A session on no trail starts trail $1.
+trail() {
+  command -v cairn >/dev/null || die "cairn is not installed"
+  local name
+  name=$(cairn show --json | jq -r 'select(.via == "session") | .trail.name // empty')
+  if [ -z "$name" ]; then
+    cairn use "$1" >/dev/null
+    name=$1
+  fi
+  echo "$name"
+}
+
+# Ticks task $1's worker step on this session's trail.
+tick() {
+  local n
+  n=$(cairn show --json | jq -r --arg h "$HOST" --arg t "$1" 'select(.via == "session") |
+    first(.trail.steps[] | select(.kind == "worker" and .host == $h and .name == $t and (.done | not)) | .n) // empty')
+  [ -z "$n" ] || cairn "done" "$n" >/dev/null
+}
+
 # The coordinator's own REX_SESSION and REX_BLOCK name local resources, so they
 # must not become defaults there.
 rx() {
@@ -66,7 +79,7 @@ rx() {
 }
 
 # Prints "<session> <block>" of the worker for task $1: the block of the
-# window labelled delegate-<coordinator> in the session labelled $1.
+# window labelled delegate in the session labelled $1.
 worker() {
   local sid ids
   sid=$(rx ls --json | jq -r --arg t "$1" '.sessions[] | select(.label == $t) | .session_id') || return 2
@@ -178,6 +191,8 @@ cmd_start() {
   [ $# -eq 0 ] && [ -n "$kind" ] && [ -n "$model" ] && [ -n "$effort" ] || usage
   [ -z "$branch" ] || [ -n "$repo" ] || usage
   [ -f "$brief/brief.md" ] || die "$brief/brief.md not found"
+  local trail
+  trail=$(trail "$task")
 
   local args
   agent_args "$kind" "$model" "$effort"
@@ -245,50 +260,14 @@ set -- ~/.claude/plugins/cache/*/pstack/*/skills/poteto-mode/SKILL.md
   [ -z "$skill" ] || prompt="You are a poteto-mode delegate; the coordinator owns the playbook. \
 Read $skill in full, including its Principles index, before any work. $prompt"
 
-  # --keep-open leaves an ended worker's screen, and its exit, for watch and read.
-  rx new "$task" --keep-open --window "$OWNER" --cwd "$cwd" -- "${CAP[@]}" "$kind" "${args[@]}" "$prompt" \
+  # --keep-open leaves an ended worker's screen, and its exit, for cairn wait and read.
+  rx new "$task" --keep-open --window delegate --cwd "$cwd" -- "${CAP[@]}" "$kind" "${args[@]}" "$prompt" \
     >/dev/null || die "failed at rex new"
   # Claude reports idle before it takes up the prompt, so idle doesn't count as
   # started. Startup hooks hold a new agent briefly; a trust prompt holds it
   # until the timeout.
-  await "$task" working,blocked,done,error | jq -c --arg cwd "$cwd" '{cwd: $cwd} + .'
-}
-
-# Prints the first outcome not yet printed of this coordinator's workers, as
-# one JSON line.
-cmd_watch() {
-  local limit=0 deadline left rc out seen
-  case $#:${1:-} in
-    0:) ;;
-    2:--for) limit=$2 ;;
-    *) usage ;;
-  esac
-  deadline=$((SECONDS + limit))
-  mkdir -p "$(dirname "$SEEN")"
-  [ -s "$SEEN" ] || echo '{}' >"$SEEN"
-  while :; do
-    left=0
-    if [ "$limit" -gt 0 ]; then
-      left=$((deadline - SECONDS))
-      [ "$left" -gt 0 ] || die "nothing new within ${limit}s"
-    fi
-    seen=$(<"$SEEN")
-    rc=0
-    out=$(rx "do" --all "$DIR/watch.lua" --args "$(jq -nc --argjson seen "$seen" --arg owner "$OWNER" \
-      --argjson timeout "$left" --argjson stall "$STALL_AFTER" \
-      '{owner: $owner, seen: $seen, timeout: $timeout, stall: $stall}')") ||
-      rc=$?
-    case $rc in
-      0)
-        jq -c --slurpfile o <(echo "$out") '.[$o[0].task] = $o[0].key' "$SEEN" >"$SEEN.tmp" && mv "$SEEN.tmp" "$SEEN"
-        jq -c 'del(.key)' <<<"$out"
-        return
-        ;;
-      124) die "nothing new within ${limit}s" ;;
-    esac
-    echo "delegate: Rex on $HOST unreachable, retrying" >&2
-    sleep 5
-  done
+  cairn add "worker $HOST/$task" >/dev/null
+  await "$task" working,blocked,done,error | jq -c --arg cwd "$cwd" --arg trail "$trail" '{cwd: $cwd, trail: $trail} + .'
 }
 
 cmd_read() {
@@ -308,6 +287,8 @@ cmd_followup() {
 cmd_reply() {
   [ $# -eq 2 ] || usage
   send_turn "$1" "$2"
+  local first=${2%%$'\n'*}
+  cairn note "$1 answered: ${first:0:200}" >/dev/null || true
 }
 
 cmd_collect() {
@@ -332,9 +313,6 @@ cmd_collect() {
 
 kill_worker() {
   rx kill "$1" >/dev/null 2>&1 || echo "no Rex session $1 on $HOST"
-  if [ -s "$SEEN" ]; then
-    jq -c --arg t "$1" 'del(.[$t])' "$SEEN" >"$SEEN.tmp" && mv "$SEEN.tmp" "$SEEN"
-  fi
 }
 
 # Removes worktree $2 of clone $1 and refs/delegate/$3; with $4, also branch $4.
@@ -354,6 +332,8 @@ cmd_clean() {
   [ $# -eq 1 ] || usage
   local m clone branch
   m=$(meta "$1")
+  # Ticked first, so a running cairn wait doesn't report the worker gone.
+  tick "$1" || echo "delegate: could not tick $1 on this session's trail" >&2
   kill_worker "$1"
   { read -r clone; read -r branch; } < <(jq -r '.clone, .branch' <<<"$m")
   [ -z "$branch" ] || drop_worktree "$clone" "$clone.$1" "$1"
@@ -506,6 +486,6 @@ cmd_prune() {
 cmd=$1
 shift
 case $cmd in
-  start | watch | read | followup | reply | collect | clean | prune) "cmd_$cmd" "$@" ;;
+  start | read | followup | reply | collect | clean | prune) "cmd_$cmd" "$@" ;;
   *) usage ;;
 esac

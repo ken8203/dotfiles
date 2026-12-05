@@ -45,10 +45,10 @@ Then write `/home/outpost/code/delegate/<task>/REPORT.md`, last, once the work i
 3. Verification: commands run and their results.
 4. Open questions and anything out of scope you noticed.
 
-Then report the outcome with one line the coordinator reads first, such as the PR and its head SHA:
+Then report the outcome with one line the coordinator reads first. When there is a PR, the line starts with its URL and head SHA, which puts the PR on the coordinator's trail:
 
 ```bash
-/home/outpost/code/delegate/<task>/signal done "<one line>"      # or partial
+/home/outpost/code/delegate/<task>/signal done "<PR URL> @ <sha>: <one line>"      # or partial
 ```
 
 When a decision outside this brief blocks you, ask instead of guessing: `signal blocked "<the question>"`, then end your turn. The answer arrives as your next turn; signal again when it is settled.

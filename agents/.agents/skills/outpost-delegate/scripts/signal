@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # signal done|partial|blocked MESSAGE
 # Reports the task's outcome to the coordinator as a Rex program status record
-# (OSC 7501, app=delegate, id=task), which its `delegate watch` picks up and
+# (OSC 7501, app=delegate, id=task), which the coordinator's `cairn wait` picks up and
 # the Rex app shows on the worker's session. A tool's shell has no terminal, so
 # the record goes to the nearest ancestor that has one: the agent's.
 set -euo pipefail
