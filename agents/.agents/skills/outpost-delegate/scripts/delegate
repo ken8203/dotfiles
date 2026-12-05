@@ -354,7 +354,7 @@ merged=$(gh pr list --head "$b" --state merged --json mergedAt,headRepository --
   echo "cleaned $1"
 }
 
-# One line per worktree of every main clone:
+# One line per worktree under ~/code of every main clone:
 #   <verdict> <name> <task> <clone> <path> <branch> <pr> <reason>
 # Only a merged PR makes a worktree prunable. Branch tips on outpost differ from
 # PR heads once the coordinator fixes up and squash-merges, so the PR state comes
@@ -370,6 +370,8 @@ for clone in "$PWD"/*/; do
     awk "/^worktree /{w=substr(\$0, 10)} /^branch /{print w, substr(\$0, 19)}" |
     while read -r path branch; do
       [ "$path" != "$clone" ] || continue
+      # Worktrees outside ~/code belong to other tools, such as Orca.
+      [ "${path%/*}" = '"$ROOT"' ] || continue
       name=${path##*/}
       task=${name#"${clone##*/}".}
       # The worker can write its record, so its branch only gates, never targets.

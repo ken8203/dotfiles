@@ -137,4 +137,4 @@ scripts/delegate prune --apply
 - A mailbox is deleted once nothing in it changed for 14 days and its task has neither a worktree nor a session.
 - A branch no worktree has checked out is deleted once its newest PR is merged or closed and nothing was committed on it since.
 
-Worktrees whose branch has no PR and sessions with no mailbox are never touched. Bring anything listed as `skip` to the user.
+Worktrees outside `~/code` (such as Orca's), worktrees whose branch has no PR, and sessions with no mailbox are never touched. Bring anything listed as `skip` to the user.
