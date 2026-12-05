@@ -3,15 +3,9 @@ name: outpost-delegate
 description: Delegate a research or implementation task to a worker on outpost. Use when a task should run on outpost, or to follow up on, clean up, or prune delegated tasks and merged worktrees on outpost.
 ---
 
-The local session is the **coordinator**; an agent on outpost is the **worker**. The **backend** carries control and state. `start` picks it from the coordinator's terminal and the task keeps it for life:
+The local session is the **coordinator**; an agent on outpost is the **worker**. Each worker is a Rex session `<task>` on outpost's Rex server, the Rex host `outpost`, which the Mac reaches over the tailnet. The user follows workers there in the Rex app, where a worker's signal shows on its session. When Rex on outpost is unreachable, run `outpost-up`, a zsh function; if the instance itself is stopped or released, hand back to the user, since claiming an instance is their call.
 
-| Backend | Picked in | Worker | The user follows it | Unreachable |
-|---|---|---|---|---|
-| `hc` | Herdr (`HC_TERMINAL_SOCKET`) | a herdr-core terminal `<task>` | under the Herdr machine `outpost` | run `outpost-hc` |
-| `rex` | Rex (`REX_SESSION`) | a Rex session `<task>` | under the Rex host `outpost` | run `outpost-rex` |
-| `ssh` | anywhere else | a headless `claude -p` or `codex exec`, one run per turn | only through `scripts/delegate read <task>`; never `blocked` | nothing to bring up |
-
-`outpost-hc` and `outpost-rex` are zsh functions. If the instance itself is stopped or released, hand back to the user, since claiming an instance is their call.
+The worker tells the coordinator where it stands with **signals**: Rex program status records it writes to its own terminal with `signal` (`done`, `partial`, or `blocked` with a question). The coordinator learns of them through one `delegate watch`, not by reading files.
 
 Files carry content: every task has a **mailbox** on outpost holding the brief going out and the report coming back. Code travels over git: `outpost:<path>` is a normal ssh remote.
 
@@ -29,56 +23,58 @@ A new task runs steps 1–5 in order; an existing task jumps to [Follow-up round
     brief.md                     coordinator → worker
     review-<n>.md                coordinator → worker, follow-up rounds
     REPORT.md                    worker → coordinator
-    .task.json                   the script's record of repo, clone, branch, base, and backend
-    .worker/                     ssh backend only: the runs' log, last exit code, and pid
+    signal                       the worker's way to report its outcome
+    .task.json                   the script's record of repo, clone, branch, base, and worker
   delegate/<project>/common.md   optional context shared by one initiative's tasks
 ```
 
 The worker runs inside the repo it works on, so it picks up that repo's instructions, skills, and Hindsight bank; the mailbox only carries files. Every worker cwd needs folder trust, kept per git repo: the mailbox inherits it from `~/code`, but a clone never does, and its worktrees take it from the clone. So each repo's main clone is set up once by the user, never by the script: `gh repo clone <owner>/<repo> ~/code/<repo>` on outpost, then run `claude` there and accept the trust prompt. The script's default clone is `~/code/<repo>`; pass `--clone` for one that lives elsewhere.
 
-`<task>` is one slug reused as the mailbox and the worker's name in Herdr or Rex, so it matches `[a-z][a-z0-9_-]{0,31}` and names no existing mailbox, since mailboxes outlive their tasks. The script refuses both.
+`<task>` is one slug reused as the mailbox and the worker's Rex session, so it matches `[a-z][a-z0-9_-]{0,31}` and names no existing mailbox, since mailboxes outlive their tasks. The script refuses both.
 
 A failed stage can still have applied, so inspect remote state before rerunning it.
 
 ## 1. Pick the worker
 
-The worker defaults to Claude on `opus` (`claude-opus-5-5`) at `medium`. A hard task gets `high`, and the hardest get `xhigh`. Never use `fable`, which costs too much. When quota forces a switch to Codex, the user names the model. The coordinator keeps its own higher effort for planning and review.
+A worker is of the coordinator's own family: Claude Code delegates to Claude, and Codex to Codex. `start` takes `--kind` from Claude Code's environment; a Codex coordinator passes `--kind codex`. A Claude worker defaults to `opus` (`claude-opus-5-5`) at `medium`. A hard task gets `high`, and the hardest get `xhigh`. Never use `fable`, which costs too much. A Codex worker's model is the user's call. The coordinator keeps its own higher effort for planning and review.
 
 ## 2. Write the brief
 
-Draft `brief.md` in a local temp directory from [`brief-template.md`](brief-template.md). The worker cannot ask mid-task, so settle open decisions with the user first. An implement brief keeps the template's Authorization, which makes the worker its PR's owner ([Owner and verifier](#owner-and-verifier)). Done when every section is filled and Deliver names the exact branch or file coming back.
+Draft `brief.md` in a local temp directory from [`brief-template.md`](brief-template.md). Settle open decisions with the user first: a worker can ask mid-task, but each question costs a round. An implement brief keeps the template's Authorization, which makes the worker its PR's owner ([Owner and verifier](#owner-and-verifier)). Done when every section is filled and Deliver names the exact branch or file coming back.
 
 When several tasks belong to one initiative, write their shared context and decisions once in `delegate/<project>/common.md` and point each brief at it.
 
 ## 3. Start
 
 ```bash
-scripts/delegate start <task> --brief <local-dir> --kind claude|codex --model <model> --effort <effort> \
+scripts/delegate start <task> --brief <local-dir> --model <model> --effort <effort> [--kind claude|codex] \
   [--repo <local-repo> [--clone <clone>] [--branch <branch> [--base <base>]]]
 ```
 
 `--branch` makes it an implement task on a worktree of the clone, based on `<base>` (default: `HEAD` of `<local-repo>`); `--repo` alone is research in the clone; neither is research in the mailbox. When pstack is installed on outpost, the launch prompt makes the worker a poteto-mode delegate and gives it the absolute path of the newest `poteto-mode/SKILL.md` there, which a Codex worker can read too. Done when it prints a `status`, normally `"working"`.
 
-Failed at `check` with no main clone or an untrusted one: hand the one-time setup above to the user. Reported no state within 30s: the worker is held at startup; look with `scripts/delegate read <task>` and bring it to the user. Backend unreachable: see the table.
+Failed at `check` with no main clone or an untrusted one: hand the one-time setup above to the user. Reported no state within 30s: the worker is held at startup; look with `scripts/delegate read <task>` and bring it to the user. Rex unreachable: run `outpost-up`.
 
-## 4. Wait
+## 4. Watch
 
 ```bash
-scripts/delegate wait <task> <timeout-ms>
+scripts/delegate watch [--for <seconds>]
 ```
 
-In Claude Code, run it with `run_in_background`, so the coordinator is woken on completion and stays free to delegate more. It reconnects on its own when the tunnel drops.
+One watch covers every worker this coordinator's pane started, including ones started after it; another coordinator's workers are its own watch's. In Claude Code, run it with `run_in_background`, so the coordinator is woken on the first outcome and stays free to delegate more; once it is handled, start the watch again while any worker is still out. It reconnects on its own when Rex drops.
 
-It returns only on an outcome, as one JSON line such as `{"status":"done","report":"done"}`. It joins the agent's state from the backend with the report's outcome: `done`, `partial`, or `blocked` when `REPORT.md` is newer than `brief.md` and every `review-*.md` and its Outcome within the first 8 lines reads so, `none` otherwise. The template asks for `Outcome: done` as the first line, and the heading form workers drift to, `## 1. Outcome` over `**Done.** …`, counts too.
+It prints each outcome once, as one JSON line such as `{"task":"fix-login","status":"done","msg":"PR #12 green at 3f2a1c9"}`:
 
 | `status` | When | Next |
 |---|---|---|
-| `done` | the agent settled with a report for this round | `report: done`: step 5; `partial` or `blocked`: read its open questions and bring them to the user |
-| `blocked` | a question or approval UI holds it | read it and bring it to the user |
-| `error`, `exited` | the agent failed or quit; `report` says whether it finished first | read it; with a report other than `none`, as for `done` |
-| `stalled` | idle 15 minutes with no final report; under `ssh`, a run that ended without one | read it and decide |
+| `done` | the worker signalled done | step 5 |
+| `partial` | the worker signalled it finished only part | read `REPORT.md`'s open questions and bring them to the user |
+| `blocked` | the worker signalled a question, in `msg` | answer it yourself when the brief's decisions settle it, else bring it to the user; send the answer with `reply` |
+| `permission` | the agent's own approval UI holds it | read it and bring it to the user |
+| `exited` | the agent quit or crashed | read it and decide |
+| `stalled` | the agent's turn ended 15 minutes ago with no signal | read it and decide |
 
-A working agent, or an idle one inside those 15 minutes, keeps it waiting: a worker idles while its background shells run, such as a CI watch, and wakes when they finish. Read any state but `done` with `scripts/delegate read <task>`.
+A worker idles while its background shells run, such as a CI watch, and wakes when they finish, so an idle worker only counts as stalled after those 15 minutes. Read any worker's screen with `scripts/delegate read <task>`.
 
 ## 5. Collect and verify
 
@@ -97,19 +93,25 @@ The report is the worker's claim; the evidence is the fact. Done when:
 
 An implement worker owns its PR. It pushes its branch, opens a draft PR, and keeps it green through rebases, CI reds, and bot review comments, force-pushing only its own branch and only with `--force-with-lease`. It never merges and never marks the PR ready. Its report names the PR URL and head SHA.
 
-Each reported PR head gets a fresh verifier at `high` from the other model family: Codex (`gpt-6-astra`, outpost's Codex default) verifies a Claude author, and Claude verifies a Codex author. Mailboxes outlive their tasks, so name it per round, `rv<n>-<task>`, shortening the task part to fit the 32-character limit. Fetch the PR head locally, then start it on a worktree there with `--repo <repo> --branch rv<n>-<task> --base <head-sha>`. Its brief makes it research: it runs `/code-review` (Codex: `/review`), plus `/security-review` when the change touches auth, permissions, external input, or secrets, and reports findings without editing, pushing, or commenting. Triage the findings and send the real ones to the owner as a [follow-up round](#follow-up-round). Clean the verifier once triaged and delete its `rv<n>-<task>` branch on outpost.
+Each reported PR head gets a fresh verifier at `high`, of the same family as every other worker but on a different model from the author's when one is available. Mailboxes outlive their tasks, so name it per round, `rv<n>-<task>`, shortening the task part to fit the 32-character limit. Fetch the PR head locally, then start it on a worktree there with `--repo <repo> --branch rv<n>-<task> --base <head-sha>`. Its brief makes it research: it runs `/code-review` (Codex: `/review`), plus `/security-review` when the change touches auth, permissions, external input, or secrets, and reports findings without editing, pushing, or commenting. Triage the findings and send the real ones to the owner as a [follow-up round](#follow-up-round). Clean the verifier once triaged and delete its `rv<n>-<task>` branch on outpost.
 
 Ask for merge authority once, at the design gate, as one of the numbered decisions. It stands for the whole program: the coordinator merges a PR once its required checks are green and a verifier passed at its current head SHA. Deploys and force-pushes to shared branches still pause for the user.
 
 ## Follow-up round
 
-Once the worker has settled, write `review-<n>.md` locally, then:
+Once the worker has signalled, write `review-<n>.md` locally, then:
 
 ```bash
 scripts/delegate followup <task> <path>/review-<n>.md
 ```
 
-Continue from step 4.
+For a short answer to a `blocked` question, send it directly:
+
+```bash
+scripts/delegate reply <task> "<answer>"
+```
+
+Both clear the worker's last signal, so the next one is this round's, and submit a new turn. Continue from step 4.
 
 ## Clean up
 

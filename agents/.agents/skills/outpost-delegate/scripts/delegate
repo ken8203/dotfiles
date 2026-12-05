@@ -1,27 +1,36 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016,SC2029  # remote scripts expand on outpost
-# The mechanical steps of outpost-delegate: ssh carries files and git; the
-# worker runs under the backend the coordinator's terminal reaches outpost by.
+# The mechanical steps of outpost-delegate: ssh carries files and git; each
+# worker is a Rex session on outpost's Rex server, reached over the tailnet.
 set -euo pipefail
 
 HOST=outpost
 ROOT=/home/outpost/code
-WAIT=$(cd "$(dirname "$0")" && pwd)/wait.lua
+DIR=$(cd "$(dirname "$0")" && pwd)
+# Workers are labelled with their coordinator's pane, so each coordinator
+# watches only its own.
+OWNER=delegate-$(printf %s "${REX_BLOCK:-any}" | shasum | cut -c1-8)
+SEEN=${XDG_STATE_HOME:-$HOME/.local/state}/outpost-delegate/seen-$HOST-${OWNER#delegate-}.json
+# A worker idles while its background shells run, such as a CI watch, and
+# wakes when they finish.
+STALL_AFTER=$((15 * 60))
 # Each worker runs in a cgroup of its own. systemd-oomd kills a whole cgroup,
 # so a worker sharing its backend's took every other worker down with it. Over
 # the cap the kernel kills the worker's largest process, its tsc or vitest, and
 # OOMPolicy=continue keeps the worker running.
 CAP=(systemd-run --user --scope --quiet --collect
   -p MemoryMax=10G -p MemorySwapMax=0 -p OOMPolicy=continue --)
+TERM_API=com.superlogical.terminal
 
 usage() {
   cat >&2 <<'EOF'
 usage:
-  delegate start <task> --brief <dir> --kind claude|codex --model <m> --effort <e>
+  delegate start <task> --brief <dir> --model <m> --effort <e> [--kind claude|codex]
                  [--repo <local-repo> [--clone <abs>] [--branch <b> [--base <rev>]]]
-  delegate wait <task> <timeout-ms>
+  delegate watch [--for <seconds>]
   delegate read <task>
   delegate followup <task> <review-file>
+  delegate reply <task> <text>
   delegate collect <task> <local-dir>
   delegate clean <task>
   delegate prune [--apply]
@@ -50,283 +59,98 @@ meta() {
   remote 'stage="read task"; cat '"$ROOT"'/delegate/"$1"/.task.json' "$1"
 }
 
-# --- Rex: a Rex session on outpost's Rex server ---
-
 # The coordinator's own REX_SESSION and REX_BLOCK name local resources, so they
 # must not become defaults there.
 rx() {
   env -u REX_SESSION -u REX_BLOCK rex -S "$HOST" "$@"
 }
 
-# The cloudflared tunnel under the Rex forward drops now and then while the
-# worker keeps running, so it retries until the deadline.
-rex_wait() {
-  local left rc
-  while :; do
-    left=$(($2 - SECONDS))
-    [ "$left" -gt 0 ] || return 124
-    rc=0
-    rx "do" -s "$1" "$WAIT" timeout="$left" states="$3" || rc=$?
-    case $rc in 0 | 124) return "$rc" ;; esac
-    if rx ls >/dev/null 2>&1 && ! rx session inspect "$1" >/dev/null 2>&1; then
-      die "no Rex session $1 on $HOST"
-    fi
-    echo "delegate: Rex on $HOST unreachable, retrying" >&2
-    sleep 5
-  done
+# Prints "<session> <block>" of the worker for task $1: the block of the
+# window labelled delegate-<coordinator> in the session labelled $1.
+worker() {
+  local sid ids
+  sid=$(rx ls --json | jq -r --arg t "$1" '.sessions[] | select(.label == $t) | .session_id') || return 2
+  [ -n "$sid" ] || return 1
+  ids=$(rx api call session.view "$(jq -nc --arg s "$sid" '{session_id: $s}')" |
+    jq -r --arg s "$sid" 'first(.windows[] | select(.label | startswith("delegate")) |
+      "\($s) \(.focused_block_id)") // empty') || return 2
+  [ -n "$ids" ] || return 1
+  echo "$ids"
 }
 
-# Waits up to $2 seconds for the worker to report one of the states in $3.
-rex_await() {
-  local rc=0
-  rex_wait "$1" $((SECONDS + $2)) "$3" || rc=$?
-  [ "$rc" -ne 124 ] || die "$1 reported none of $3 within $2s; look with: delegate read $1"
-  return "$rc"
+# Calls terminal method $3 on block $2 of session $1.
+term() {
+  rx api call -s "$1" "$TERM_API.$3" "$(jq -nc --arg b "$2" '{block_id: $b}')"
 }
 
-rex_launch() {
-  local task=$1 cwd=$2 prompt=$3
-  shift 3
-  rx new "$task" -c "$cwd" -- "${CAP[@]}" "$@" "$prompt" >/dev/null || die "failed at rex new"
-  # Claude reports idle before it takes up the prompt, so idle doesn't count as
-  # started. Startup hooks hold a new agent briefly; a trust prompt holds it
-  # until the timeout.
-  rex_await "$task" 30 working,blocked,done,error
+# The worker's agent state and when it reported it: none with no worker,
+# exited once its program has ended, unknown when Rex can't be reached, else
+# the agent's own status.
+agent_state() {
+  local ids rc=0 sid bid
+  ids=$(worker "$1") || rc=$?
+  case $rc in 0) ;; 1) echo none - && return ;; *) echo unknown - && return ;; esac
+  read -r sid bid <<<"$ids"
+  local p
+  if ! p=$(term "$sid" "$bid" process 2>/dev/null); then
+    echo unknown -
+    return
+  fi
+  if ! jq -e '.child' >/dev/null <<<"$p"; then
+    echo exited -
+    return
+  fi
+  term "$sid" "$bid" program_status 2>/dev/null |
+    jq -r 'first(.records[] | select(.app != "delegate") | "\(.state) \(.updated_at)") // "none -"' ||
+    echo unknown -
 }
 
-rex_read() {
-  rx capture -s "$1" --trim --unwrap | tail -n 120
-}
-
-rex_send() {
-  rx send -s "$1" "$2"
-  rx send-key -s "$1" enter
-  rex_await "$1" 30 working,blocked
-}
-
-rex_kill() {
-  rx kill "$1" >/dev/null 2>&1 || echo "no Rex session $1 on $HOST"
-}
-
-# --- hc: a terminal on outpost's herdr-core, the machine `outpost` in Herdr ---
-
-hcx() {
-  herdr-core "$@"
-}
-
-# The worker's status, or exited once its program has ended.
-hc_status() {
-  hcx get --json "$HOST/$1" | jq -r 'if .state == "finished" then "exited" else .status.state // "none" end'
-}
-
-# Waits up to $2 seconds for the worker to report one of the states in $3.
-# hc wait returns at once on a settled status, so it only paces the loop.
-hc_await() {
-  local deadline=$((SECONDS + $2)) status t
+# Waits up to 30 seconds for task $1's agent to report one of the states in
+# $2, in a report other than the one at time $3 when given.
+await() {
+  local deadline=$((SECONDS + 30)) state stamp
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if status=$(hc_status "$1" 2>/dev/null); then
-      if [[ ,$3,exited, == *",$status,"* ]]; then
-        jq -nc --arg s "$status" '{status: $s}'
-        return
-      fi
-    elif hcx get --json "$HOST/$1" 2>&1 >/dev/null | grep -q '"not_found"'; then
-      die "no hc terminal $1 on $HOST"
-    else
-      echo "delegate: hc on $HOST unreachable, retrying" >&2
-      sleep 4
-    fi
-    t=$((deadline - SECONDS))
-    hcx wait --json "$HOST/$1" --timeout $((t > 60 ? 60 : t < 1 ? 1 : t)) >/dev/null 2>&1 || true
-    sleep 5
-  done
-  return 124
-}
-
-hc_launch() {
-  local task=$1 cwd=$2 prompt=$3 rc=0
-  shift 3
-  # Codex runs its commands outside hc unless it keeps no daemon.
-  [ "$1" != codex ] || set -- "$@" --no-daemon
-  # No parent: the coordinator's terminal is not the worker's owner, and the
-  # worker must outlive this script.
-  hcx run --json --on "$HOST" --bg --no-parent --name "$task" --cwd "$cwd" "${CAP[@]}" "$@" "$prompt" >/dev/null ||
-    die "failed at hc run"
-  hc_await "$task" 30 working,blocked,done,error || rc=$?
-  [ "$rc" -ne 124 ] || die "$task reported nothing within 30s; look with: delegate read $task"
-  return "$rc"
-}
-
-hc_wait() {
-  hc_await "$1" $(($2 - SECONDS)) "$3"
-}
-
-hc_read() {
-  hcx read "$HOST/$1" --lines 120 | tail -n 120
-}
-
-hc_send() {
-  hcx send "$HOST/$1" "$2" >/dev/null
-  hc_await "$1" 30 working,blocked || die "$1 took up nothing within 30s; look with: delegate read $1"
-}
-
-hc_kill() {
-  hcx kill "$HOST/$1" >/dev/null 2>&1 || true
-  hcx rm "$HOST/$1" >/dev/null 2>&1 || echo "no hc terminal $1 on $HOST"
-}
-
-# --- ssh: a headless run in the background, kept in the mailbox's .worker ---
-# One run per turn: log collects every turn's output, exit holds the last
-# run's code, and pid its process group.
-
-# Runs one turn in $2 from the argv after it.
-ssh_run() {
-  remote '
-w='"$ROOT"'/delegate/$1/.worker cwd=$2
-shift 2
-stage=launch
-mkdir -p "$w"
-rm -f "$w/exit"
-cd "$cwd"
-setsid nohup bash -c "\"\$@\" >>\"\$0/log\" 2>&1 </dev/null; echo \$? >\"\$0/exit\"" "$w" "$@" >/dev/null 2>&1 </dev/null &
-echo $! >"$w/pid"
-' "$1" "$2" "${CAP[@]}" "${@:3}"
-}
-
-# Prints the worker's status once it settles or $2 seconds pass, when it is
-# still working.
-ssh_poll() {
-  remote '
-w='"$ROOT"'/delegate/$1/.worker
-stage=wait
-s=working
-while [ ! -e "$w/exit" ] && kill -0 "$(cat "$w/pid")" 2>/dev/null && [ $SECONDS -lt "$2" ]; do
-  sleep 3
-done
-if [ -e "$w/exit" ]; then
-  [ "$(cat "$w/exit")" = 0 ] && s=done || s=error
-elif ! kill -0 "$(cat "$w/pid")" 2>/dev/null; then
-  s=error
-fi
-jq -nc --arg s "$s" "{status: \$s}"
-' "$@"
-}
-
-# Runs one turn of a $4 worker in $2 with the agent flags after $5, resuming
-# session $5 unless it is empty.
-ssh_turn() {
-  local task=$1 cwd=$2 prompt=$3 kind=$4 resume=$5
-  shift 5
-  case $kind in
-    claude)
-      ssh_run "$task" "$cwd" claude -p "$@" --output-format stream-json --verbose \
-        ${resume:+--resume "$resume"} "$prompt"
-      ;;
-    codex)
-      ssh_run "$task" "$cwd" codex exec "$@" --skip-git-repo-check --json \
-        ${resume:+resume "$resume"} "$prompt"
-      ;;
-  esac
-}
-
-ssh_launch() {
-  local task=$1 cwd=$2 prompt=$3 kind=$4
-  shift 4
-  ssh_turn "$task" "$cwd" "$prompt" "$kind" '' "$@"
-  # A run that fails at startup ends at once; anything later is the wait's.
-  sleep 3
-  ssh_poll "$task" 0
-}
-
-# The cloudflared tunnel drops long ssh sessions (exit 255) while the worker
-# keeps running, so it reconnects until the deadline.
-ssh_wait() {
-  local left rc out
-  while :; do
-    left=$(($2 - SECONDS))
-    [ "$left" -gt 0 ] || return 124
-    rc=0
-    out=$(ssh_poll "$1" "$left") || rc=$?
-    if [ "$rc" -ne 255 ]; then
-      [ "$rc" -eq 0 ] || return "$rc"
-      [ "$out" != '{"status":"working"}' ] || return 124
-      echo "$out"
+    read -r state stamp < <(agent_state "$1")
+    if [[ ,$2, == *",$state,"* && $stamp != "${3:-}" ]]; then
+      jq -nc --arg s "$state" '{status: $s}'
       return
     fi
-    echo "delegate: ssh dropped, reconnecting" >&2
-    sleep 5
+    [ "$state" != exited ] || die "$1 exited; look with: delegate read $1"
+    sleep 2
   done
+  die "$1 reported none of $2 within 30s; look with: delegate read $1"
 }
 
-# Renders Claude's stream-json and Codex's --json events as text.
-ssh_read() {
-  remote '
-stage=read
-jq -rR '\''. as $l | (try fromjson catch null) as $e
-| if $e == null then $l
-  elif $e.type == "assistant" then $e.message.content[]?
-    | if .type == "text" then .text
-      elif .type == "tool_use" then "→ \(.name) \(.input | tostring | .[:160])"
-      else empty end
-  elif $e.type == "item.completed" then $e.item
-    | if .type == "agent_message" then .text
-      elif .type == "command_execution" then "→ \(.command)"
-      else empty end
-  elif $e.type == "result" then "[\($e.subtype)] \($e.result // "")"
-  else empty end'\'' '"$ROOT"'/delegate/"$1"/.worker/log | tail -n 120
-' "$1"
+# Clears the task's status record, so the next signal is the next round's.
+# The agent owns the terminal it went to, so it goes there again.
+clear_signal() {
+  local ids sid bid pid
+  ids=$(worker "$1") || die "no worker $1 on $HOST"
+  read -r sid bid <<<"$ids"
+  pid=$(term "$sid" "$bid" process | jq -r '.child.pid // empty')
+  [ -n "$pid" ] || die "$1 has exited; look with: delegate read $1"
+  remote 'stage=clear; printf %s "$2" >"/dev/$(ps -o tty= -p "$1" | tr -d " ")"' \
+    "$pid" $'\e]7501;state=clear:app=delegate:id=task\e\\'
 }
 
-# Resumes the session the log last names: Claude tags every event with its
-# session_id, Codex opens with a thread_id.
-ssh_send() {
-  local kind model effort cwd session
-  { read -r kind; read -r model; read -r effort; read -r cwd; } < <(jq -r '.kind, .model, .effort, .cwd' <<<"$3")
-  session=$(remote '
-w='"$ROOT"'/delegate/$1/.worker
-stage=check
-if [ ! -e "$w/exit" ]; then echo "$1 is still running; wait for it first" >&2; exit 1; fi
-jq -rR "fromjson? | .thread_id // .session_id // empty" "$w/log" | tail -n 1
-' "$1")
-  # The worker can write both the record and the log, so a value shaped like a
-  # flag must not reach the next run's argv.
-  [[ $session =~ ^[0-9a-f-]{36}$ ]] || die "no session in $1's log"
-  [[ $model =~ ^[A-Za-z0-9][][A-Za-z0-9._:-]*$ && $effort =~ ^[a-z]+$ ]] ||
-    die "unexpected model or effort in $1's record"
-  agent_args "$kind" "$model" "$effort"
-  ssh_turn "$1" "$cwd" "$2" "$kind" "$session" "${args[@]}"
-  echo '{"status":"working"}'
+# Submits $2 to task $1's agent as a new turn. A short turn can end between
+# two looks, so any report after the submit shows it was taken up.
+send_turn() {
+  local ids sid bid stamp
+  clear_signal "$1"
+  ids=$(worker "$1")
+  read -r sid bid <<<"$ids"
+  read -r _ stamp < <(agent_state "$1")
+  rx send -s "$sid" -b "$bid" --submit "$2"
+  await "$1" working,blocked,idle,done,error "$stamp"
 }
 
-ssh_kill() {
-  remote '
-w='"$ROOT"'/delegate/$1/.worker
-stage=kill
-if [ ! -e "$w/exit" ] && kill -0 "$(cat "$w/pid" 2>/dev/null)" 2>/dev/null; then
-  kill -- "-$(cat "$w/pid")"
-fi
-' "$1"
-}
-
-# --- commands ---
-
-# Sets args to the flags a $1 worker runs with in every backend.
+# Sets args to the flags a $1 worker runs with.
 agent_args() {
   case $1 in
     claude) args=(--permission-mode auto --model "$2" --effort "$3") ;;
     codex) args=(--approve-for-me -m "$2" -c "model_reasoning_effort=$3") ;;
     *) usage ;;
-  esac
-}
-
-# The backend in task record $1; tasks from before backends were recorded ran on Rex.
-# The record lives where the worker can write, so its value picks a function
-# only from this list.
-backend() {
-  local b
-  b=$(jq -r '.backend // "rex"' <<<"$1")
-  case $b in
-    rex | hc | ssh) echo "$b" ;;
-    *) die "unknown backend $b" ;;
   esac
 }
 
@@ -349,21 +173,15 @@ cmd_start() {
     esac
     shift 2
   done
-  [ $# -eq 0 ] && [ -n "$model" ] && [ -n "$effort" ] || usage
+  # A worker is of the coordinator's own family.
+  [ -n "$kind" ] || [ -z "${CLAUDECODE:-}" ] || kind=claude
+  [ $# -eq 0 ] && [ -n "$kind" ] && [ -n "$model" ] && [ -n "$effort" ] || usage
   [ -z "$branch" ] || [ -n "$repo" ] || usage
   [ -f "$brief/brief.md" ] || die "$brief/brief.md not found"
 
   local args
   agent_args "$kind" "$model" "$effort"
-
-  # The worker goes where the coordinator's terminal looks: Herdr, Rex, or
-  # neither, which leaves a headless run that only this script follows.
-  local backend=ssh
-  if [ -n "${HC_TERMINAL_SOCKET:-}" ]; then
-    backend=hc
-  elif [ -n "${REX_SESSION:-}" ]; then
-    backend=rex
-  fi
+  rx ls >/dev/null || die "Rex on $HOST is unreachable; run outpost-up"
 
   local base_sha='' cwd=$ROOT/delegate/$task
   if [ -n "$repo" ]; then
@@ -384,12 +202,14 @@ cmd_start() {
 
   local meta
   meta=$(jq -nc --arg repo "$repo" --arg clone "$clone" --arg branch "$branch" --arg base "$base_sha" \
-    --arg backend "$backend" --arg kind "$kind" --arg model "$model" --arg effort "$effort" --arg cwd "$cwd" \
+    --arg kind "$kind" --arg model "$model" --arg effort "$effort" --arg cwd "$cwd" \
     '{repo: $repo, clone: $clone, branch: $branch, base: $base,
-      backend: $backend, kind: $kind, model: $model, effort: $effort, cwd: $cwd}')
+      kind: $kind, model: $model, effort: $effort, cwd: $cwd}')
 
+  # The mailbox gets the brief and its own copy of signal, so the worker
+  # reports with the script this coordinator reads.
   local skill
-  skill=$(COPYFILE_DISABLE=1 tar --no-xattrs -C "$brief" -cf - . | remote '
+  skill=$(COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C "$brief" . -C "$DIR" signal | remote '
 task=$1 clone=$2 branch=$3 kind=$4 meta=$5
 mb='"$ROOT"'/delegate/$task
 stage=check
@@ -420,105 +240,74 @@ set -- ~/.claude/plugins/cache/*/pstack/*/skills/poteto-mode/SKILL.md
 [ $# -eq 0 ] || printf "%s\n" "$@" | awk -F/ "{print \$(NF - 3), \$0}" | sort -V | tail -n 1 | cut -d" " -f2-
 ' "$task" "$clone" "$branch" "$kind" "$meta")
 
-  local prompt="Read $ROOT/delegate/$task/brief.md and follow it. Reply DONE when REPORT.md is written."
+  local prompt="Read $ROOT/delegate/$task/brief.md and follow it."
   # An absolute path, so a Codex worker can read it too.
   [ -z "$skill" ] || prompt="You are a poteto-mode delegate; the coordinator owns the playbook. \
 Read $skill in full, including its Principles index, before any work. $prompt"
 
-  "${backend}_launch" "$task" "$cwd" "$prompt" "$kind" "${args[@]}" |
-    jq -c --arg cwd "$cwd" --arg backend "$backend" '{cwd: $cwd, backend: $backend} + .'
+  # --keep-open leaves an ended worker's screen, and its exit, for watch and read.
+  rx new "$task" --keep-open --window "$OWNER" --cwd "$cwd" -- "${CAP[@]}" "$kind" "${args[@]}" "$prompt" \
+    >/dev/null || die "failed at rex new"
+  # Claude reports idle before it takes up the prompt, so idle doesn't count as
+  # started. Startup hooks hold a new agent briefly; a trust prompt holds it
+  # until the timeout.
+  await "$task" working,blocked,done,error | jq -c --arg cwd "$cwd" '{cwd: $cwd} + .'
 }
 
-# Workers also write the Outcome as a heading over its value, e.g. "## 1. Outcome"
-# then "**Done.** PR #12", so that form counts too.
-report_state() {
-  remote '
-mb='"$ROOT"'/delegate/$1 s=none
-stage=report
-if [ -f "$mb/REPORT.md" ] && o=$(awk "
-NF && n++ < 8 {
-  l = tolower(\$0); sub(/^[#*_ 0-9.-]+/, \"\", l)
-  if (want) { v = l; exit }
-  if (l ~ /^(outcome|結果)/) { sub(/^(outcome|結果)[*_ ]*(:|：)?[*_ ]*/, \"\", l); if (l != \"\") { v = l; exit }; want = 1 }
-}
-END { if (!match(v, /^(done|partial|blocked)/)) exit 1; print substr(v, 1, RLENGTH) }" "$mb/REPORT.md"); then
-  s=$o
-  for f in "$mb"/brief.md "$mb"/review-*.md; do
-    [ ! -e "$f" ] || [ "$mb/REPORT.md" -nt "$f" ] || s=none
-  done
-fi
-echo "$s"
-' "$1"
-}
-
-# A worker idles while its background shells run, such as a CI watch, and
-# wakes when they finish.
-STALL_AFTER=$((15 * 60))
-
-cmd_wait() {
-  [ $# -eq 2 ] || usage
-  local task=$1 deadline=$((SECONDS + $2 / 1000)) b grace=$STALL_AFTER idle='' states limit out rc status report
-  b=$(backend "$(meta "$task")")
-  # A headless run that has ended never wakes.
-  [ "$b" != ssh ] || grace=0
+# Prints the first outcome not yet printed of this coordinator's workers, as
+# one JSON line.
+cmd_watch() {
+  local limit=0 deadline left rc out seen
+  case $#:${1:-} in
+    0:) ;;
+    2:--for) limit=$2 ;;
+    *) usage ;;
+  esac
+  deadline=$((SECONDS + limit))
+  mkdir -p "$(dirname "$SEEN")"
+  [ -s "$SEEN" ] || echo '{}' >"$SEEN"
   while :; do
-    if [ -n "$idle" ]; then
-      states=working,blocked,error,exited limit=$((idle + grace))
-      [ "$limit" -lt "$deadline" ] || limit=$deadline
-    else
-      states=idle,done,blocked,error,exited limit=$deadline
+    left=0
+    if [ "$limit" -gt 0 ]; then
+      left=$((deadline - SECONDS))
+      [ "$left" -gt 0 ] || die "nothing new within ${limit}s"
     fi
+    seen=$(<"$SEEN")
     rc=0
-    out=$("${b}_wait" "$task" "$limit" "$states") || rc=$?
-    if [ "$rc" -eq 124 ]; then
-      [ "$limit" -lt "$deadline" ] || die "timed out waiting for $task"
-      out='{"status":"stalled"}'
-    elif [ "$rc" -ne 0 ]; then
-      return "$rc"
-    fi
-    status=$(jq -r .status <<<"$out")
-    case $status in
-      working)
-        idle=''
-        continue
-        ;;
-      blocked)
-        echo "$out"
+    out=$(rx "do" --all "$DIR/watch.lua" --args "$(jq -nc --argjson seen "$seen" --arg owner "$OWNER" \
+      --argjson timeout "$left" --argjson stall "$STALL_AFTER" \
+      '{owner: $owner, seen: $seen, timeout: $timeout, stall: $stall}')") ||
+      rc=$?
+    case $rc in
+      0)
+        jq -c --slurpfile o <(echo "$out") '.[$o[0].task] = $o[0].key' "$SEEN" >"$SEEN.tmp" && mv "$SEEN.tmp" "$SEEN"
+        jq -c 'del(.key)' <<<"$out"
         return
         ;;
+      124) die "nothing new within ${limit}s" ;;
     esac
-    report=$(report_state "$task")
-    case $status:$report in
-      error:* | exited:* | stalled:none) ;;
-      *:none)
-        idle=${idle:-$SECONDS}
-        continue
-        ;;
-      *) out='{"status":"done"}' ;;
-    esac
-    jq -c --arg r "$report" '. + {report: $r}' <<<"$out"
-    return
+    echo "delegate: Rex on $HOST unreachable, retrying" >&2
+    sleep 5
   done
 }
 
 cmd_read() {
   [ $# -eq 1 ] || usage
-  local b
-  b=$(backend "$(meta "$1")")
-  "${b}_read" "$1"
+  rx capture -s "$1" --trim --unwrap | tail -n 120
 }
 
 cmd_followup() {
   [ $# -eq 2 ] || usage
-  local name m b
+  local name
   name=$(basename "$2")
   [[ $name =~ ^review-[0-9]+\.md$ ]] || die "review file must be named review-<n>.md"
-  m=$(meta "$1")
-  b=$(backend "$m")
-
   remote 'stage=ship; test -d '"$ROOT"'/delegate/"$1"; cat >'"$ROOT"'/delegate/"$1/$2"' "$1" "$name" <"$2"
-  "${b}_send" "$1" \
-    "Read $ROOT/delegate/$1/$name and address it. Update REPORT.md, then reply DONE." "$m"
+  send_turn "$1" "Read $ROOT/delegate/$1/$name and address it. Update REPORT.md, then signal again."
+}
+
+cmd_reply() {
+  [ $# -eq 2 ] || usage
+  send_turn "$1" "$2"
 }
 
 cmd_collect() {
@@ -541,6 +330,13 @@ cmd_collect() {
   echo "report: $dir/REPORT.md"
 }
 
+kill_worker() {
+  rx kill "$1" >/dev/null 2>&1 || echo "no Rex session $1 on $HOST"
+  if [ -s "$SEEN" ]; then
+    jq -c --arg t "$1" 'del(.[$t])' "$SEEN" >"$SEEN.tmp" && mv "$SEEN.tmp" "$SEEN"
+  fi
+}
+
 # Removes worktree $2 of clone $1 and refs/delegate/$3; with $4, also branch $4.
 drop_worktree() {
   remote '
@@ -556,17 +352,16 @@ fi
 
 cmd_clean() {
   [ $# -eq 1 ] || usage
-  local m b clone branch
+  local m clone branch
   m=$(meta "$1")
-  b=$(backend "$m")
-  "${b}_kill" "$1"
+  kill_worker "$1"
   { read -r clone; read -r branch; } < <(jq -r '.clone, .branch' <<<"$m")
   [ -z "$branch" ] || drop_worktree "$clone" "$clone.$1" "$1"
   echo "cleaned $1"
 }
 
 # One line per worktree of every main clone:
-#   <verdict> <name> <task> <clone> <path> <branch> <pr> <reason> <backend>
+#   <verdict> <name> <task> <clone> <path> <branch> <pr> <reason>
 # Only a merged PR makes a worktree prunable. Branch tips on outpost differ from
 # PR heads once the coordinator fixes up and squash-merges, so the PR state comes
 # from gh rather than from git ancestry.
@@ -583,16 +378,11 @@ for clone in "$PWD"/*/; do
       [ "$path" != "$clone" ] || continue
       name=${path##*/}
       task=${name#"${clone##*/}".}
-      # With a mailbox there may be a worker, whatever branch its record names,
-      # and the worker can write that record, so only a listed backend counts.
-      rec=delegate/$task/.task.json backend=- recbranch=$branch
-      if [ -f "$rec" ]; then
-        backend=$(jq -r ".backend // \"rex\"" "$rec")
-        case $backend in rex | hc | ssh) ;; *) backend=bad ;; esac
-        recbranch=$(jq -r .branch "$rec")
-      fi
+      # The worker can write its record, so its branch only gates, never targets.
+      rec=delegate/$task/.task.json recbranch=$branch
+      [ ! -f "$rec" ] || recbranch=$(jq -r .branch "$rec")
       if ! prs=$(cd "$clone" && gh pr list --head "$branch" --state all --limit 20 --json number,state,mergedAt); then
-        echo "skip $name $task $clone $path $branch - gh-failed $backend"
+        echo "skip $name $task $clone $path $branch - gh-failed"
         continue
       fi
       read -r pr state merged < <(jq -r "(map(select(.state == \"OPEN\")) + map(select(.state == \"MERGED\")) + .)[0] // {}
@@ -615,82 +405,33 @@ for clone in "$PWD"/*/; do
           fi
           ;;
       esac
-      echo "$verdict $name $task $clone $path $branch $pr $reason $backend"
+      echo "$verdict $name $task $clone $path $branch $pr $reason"
     done
 done
 '
 }
 
-# Workers whose task has no worktree: given <backend>:<task> args, one line each,
-#   <verdict> <task> <backend> <reason>
+# Workers whose task has no worktree: given task args, one line each,
+#   <verdict> <task> <reason>
 # A worker is prunable once its report has sat for a day, so one still in
 # follow-up rounds is left alone.
 prune_orphans() {
   remote '
 stage=orphans
-for w in "$@"; do
-  b=${w%%:*} t=${w#*:} mb='"$ROOT"'/delegate/${w#*:}
-  if [ ! -f "$mb/.task.json" ]; then echo "keep $t $b no-mailbox"; continue; fi
-  if [ "$(jq -r ".backend // \"rex\"" "$mb/.task.json")" != "$b" ]; then echo "keep $t $b other-backend"; continue; fi
+for t in "$@"; do
+  mb='"$ROOT"'/delegate/$t
+  if [ ! -f "$mb/.task.json" ]; then echo "keep $t no-mailbox"; continue; fi
   clone=$(jq -r .clone "$mb/.task.json")
   if [ -n "$(jq -r .branch "$mb/.task.json")" ] && [ -d "$clone.$t" ]; then continue; fi
   if [ ! -f "$mb/REPORT.md" ]; then
-    echo "keep $t $b no-report"
+    echo "keep $t no-report"
   elif [ -n "$(find "$mb/REPORT.md" -mmin -1440)" ]; then
-    echo "keep $t $b fresh-report"
+    echo "keep $t fresh-report"
   else
-    echo "prune $t $b reported"
+    echo "prune $t reported"
   fi
 done
 ' "$@"
-}
-
-# The worker's state for a prune: none when it has no session, unknown when
-# its backend can't be reached.
-worker_state() {
-  case $1 in
-    -) echo none ;;
-    rex)
-      if [ -z "${rex_names+x}" ]; then
-        echo unknown
-      elif ! grep -qxF -- "$2" <<<"$rex_names"; then
-        echo none
-      else
-        local out
-        if out=$(rx "do" -s "$2" "$WAIT" timeout=1 states=idle,done,working,blocked,error,exited 2>/dev/null); then
-          jq -r .status <<<"$out"
-        else
-          echo unknown
-        fi
-      fi
-      ;;
-    hc)
-      if [ -z "${hc_names+x}" ]; then
-        echo unknown
-      elif ! grep -qxF -- "$2" <<<"$hc_names"; then
-        echo none
-      else
-        hc_status "$2" 2>/dev/null || echo unknown
-      fi
-      ;;
-    ssh) ssh_poll "$2" 0 2>/dev/null | jq -r .status || echo unknown ;;
-  esac
-}
-
-list_workers() {
-  unset rex_names hc_names
-  local names
-  if names=$(rx ls --json 2>/dev/null | jq -r '.sessions[].label'); then
-    rex_names=$names
-  else
-    echo "delegate: Rex on $HOST unreachable; its workers are skipped" >&2
-  fi
-  if names=$(hcx ls --all --json 2>/dev/null | jq -r --arg h "$HOST/" '.terminals[].address | select(startswith($h))' |
-    while read -r a; do hcx get --json "$a" | jq -r '.name // empty'; done); then
-    hc_names=$names
-  else
-    echo "delegate: hc unreachable; its workers are skipped" >&2
-  fi
 }
 
 cmd_prune() {
@@ -701,14 +442,18 @@ cmd_prune() {
     *) usage ;;
   esac
 
-  list_workers
+  local names reach=1
+  if ! names=$(rx ls --json 2>/dev/null | jq -r '.sessions[].label'); then
+    echo "delegate: Rex on $HOST unreachable; workers count as unknown" >&2
+    reach=''
+  fi
 
   # The scan comes in on fd 3, since ssh and rex in the loop read stdin.
-  local verdict name task clone path branch pr reason b state pruned=0 done_tasks=()
-  while read -r verdict name task clone path branch pr reason b <&3; do
-    case $b in rex | hc | ssh | -) ;; *) verdict=skip reason="unknown-backend-$b" b=- ;; esac
+  local verdict name task clone path branch pr reason state pruned=0 done_tasks=()
+  while read -r verdict name task clone path branch pr reason <&3; do
     if [ "$verdict" = prune ]; then
-      state=$(worker_state "$b" "$task")
+      state=unknown
+      [ -z "$reach" ] || read -r state _ < <(agent_state "$task")
       case $state in
         none | idle | done | exited | error) ;;
         *) verdict=skip reason="worker-$state" ;;
@@ -719,37 +464,34 @@ cmd_prune() {
     pruned=$((pruned + 1))
     done_tasks+=("$task")
     [ -n "$apply" ] || continue
-    [ "$b" = - ] || "${b}_kill" "$task" >/dev/null
+    [ -z "$reach" ] || kill_worker "$task" >/dev/null
     drop_worktree "$clone" "$path" "$task" "$branch"
   done 3< <(prune_scan)
 
   # A worker whose worktree went above is already gone.
-  local valid=() list n
-  for b in rex hc; do
-    list=${b}_names
-    while read -r n; do
-      [ -n "$n" ] || continue
-      [[ " ${done_tasks[*]-} " != *" $n "* ]] || continue
-      if [[ $n =~ ^[a-z][a-z0-9_-]{0,31}$ ]]; then
-        valid+=("$b:$n")
-      else
-        printf '%-6s %-40s %-7s %s\n' keep "$n" - "$b not-a-task"
-      fi
-    done <<<"${!list-}"
-  done
+  local valid=() n
+  while read -r n; do
+    [ -n "$n" ] || continue
+    [[ " ${done_tasks[*]-} " != *" $n "* ]] || continue
+    if [[ $n =~ ^[a-z][a-z0-9_-]{0,31}$ ]]; then
+      valid+=("$n")
+    else
+      printf '%-6s %-40s %-7s %s\n' keep "$n" - not-a-task
+    fi
+  done <<<"${names-}"
   if [ ${#valid[@]} -gt 0 ]; then
-    while read -r verdict task b reason <&3; do
+    while read -r verdict task reason <&3; do
       if [ "$verdict" = prune ]; then
-        state=$(worker_state "$b" "$task")
+        read -r state _ < <(agent_state "$task")
         case $state in
           idle | done | exited | error) ;;
           *) verdict=skip reason="worker-$state" ;;
         esac
       fi
-      printf '%-6s %-40s %-7s %s\n' "$verdict" "$task" - "$b $reason"
+      printf '%-6s %-40s %-7s %s\n' "$verdict" "$task" - "$reason"
       [ "$verdict" = prune ] || continue
       pruned=$((pruned + 1))
-      [ -z "$apply" ] || "${b}_kill" "$task" >/dev/null
+      [ -z "$apply" ] || kill_worker "$task" >/dev/null
     done 3< <(prune_orphans "${valid[@]}")
   fi
 
@@ -764,6 +506,6 @@ cmd_prune() {
 cmd=$1
 shift
 case $cmd in
-  start | wait | read | followup | collect | clean | prune) "cmd_$cmd" "$@" ;;
+  start | watch | read | followup | reply | collect | clean | prune) "cmd_$cmd" "$@" ;;
   *) usage ;;
 esac

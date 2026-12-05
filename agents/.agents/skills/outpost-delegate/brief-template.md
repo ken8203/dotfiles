@@ -1,6 +1,6 @@
 # <task>: <one-line goal>
 
-You are a worker on outpost. A coordinator session on the user's local machine owns scope, decisions, and review. It reads only `REPORT.md` and whatever you deliver below.
+You are a worker on outpost. A coordinator session on the user's local machine owns scope, decisions, and review. It reads only your signal, `REPORT.md`, and whatever you deliver below.
 
 ## Context
 
@@ -38,10 +38,17 @@ Implement, always: before opening the PR, run `/simplify` (fallback `/simplify-r
 - Implement: commits on `<branch>`, grouped by meaning, pushed, with its draft PR green and its bot review comments handled. `REPORT.md` names the PR URL and its head SHA.
 - Research: the findings, with a source for every claim, go in `REPORT.md`.
 
-Then write `/home/outpost/code/delegate/<task>/REPORT.md`, last, once the work is finished. The coordinator's wait returns on its first line, so that line is exactly `Outcome: done`, `Outcome: partial`, or `Outcome: blocked`. A note you leave before then, such as progress, must not start with `Outcome:`. After that line:
+Then write `/home/outpost/code/delegate/<task>/REPORT.md`, last, once the work is finished:
 
-1. What changed or what was found.
-2. Verification: commands run and their results.
-3. Open questions and anything out of scope you noticed.
+1. Outcome: done, partial, or blocked.
+2. What changed or what was found.
+3. Verification: commands run and their results.
+4. Open questions and anything out of scope you noticed.
 
-When a decision outside this brief blocks you, record it under Open questions and stop there.
+Then report the outcome with one line the coordinator reads first, such as the PR and its head SHA:
+
+```bash
+/home/outpost/code/delegate/<task>/signal done "<one line>"      # or partial
+```
+
+When a decision outside this brief blocks you, ask instead of guessing: `signal blocked "<the question>"`, then end your turn. The answer arrives as your next turn; signal again when it is settled.
