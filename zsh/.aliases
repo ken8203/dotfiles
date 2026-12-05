@@ -38,22 +38,24 @@ alias rd="revdiff"
 [[ -x /opt/homebrew/bin/zed ]] && alias authzed="/opt/homebrew/bin/zed"
 
 # Outpost
-# Bring up Rex on an Outpost instance and the forward the Rex app reaches it by.
-# A new instance keeps only the data disk, so Rex lives in ~/.local/bin and runs
-# as a systemd user service, and the bash login shell of the image hands Rex
-# terminals to zsh, since chsh needs root and dies with the instance. The server
-# listens only on its Unix socket; scripts/outpost-rex-forward, built here and
-# kept up by a launchd agent, carries it to a loopback port.
+# Bring up Rex on an Outpost instance and make it the Rex host of the same name.
+# A new instance keeps only the data disk, so Rex lives in ~/.local/bin, from
+# the release channel this Mac runs, as a systemd user service, and the bash
+# login shell of the image hands Rex terminals to zsh, since chsh needs root and
+# dies with the instance. The server joins the tailnet as its own node, named
+# after the host; its node state also lives on the data disk, so it keeps its
+# address. MagicDNS stays off here, so the tailnet's names resolve through
+# /etc/resolver only.
 # Usage: outpost-rex [host]
 outpost-rex() {
   emulate -L zsh
-  local host=${1:-outpost} port sock dir token src bin label plist tmp
-  port=$(( 7297 + $(cksum <<<"$host" | cut -d' ' -f1) % 1000 ))
+  local host=${1:-outpost} channel st url i
+  channel=$(rex version | sed -En '1s/.*-([a-z]+)\..*/\1/p')
 
-  sock=$(ssh "$host" 'bash -s' <<'EOF'
+  st=$(ssh "$host" 'bash -s' "$host" "${channel:-stable}" <<'EOF'
 set -euo pipefail
-bin=~/.local/bin/rex
-rel=$(curl -fsSL --retry 3 https://blob.superlogical.com/api/releases/rex/snapshot)
+host=$1 channel=$2 bin=~/.local/bin/rex changed=
+rel=$(curl -fsSL --retry 3 "https://blob.superlogical.com/api/releases/rex/$channel")
 if [ "$("$bin" version 2>/dev/null | sed -n 's/^commit: //p')" != "$(jq -r .commit <<<"$rel")" ]; then
   art=$(jq -c --arg f "rex-linux-$(dpkg --print-architecture).tar.gz" '.artifacts[] | select(.filename == $f)' <<<"$rel")
   dir=$(mktemp -d)
@@ -62,138 +64,90 @@ if [ "$("$bin" version 2>/dev/null | sed -n 's/^commit: //p')" != "$(jq -r .comm
   echo "$(jq -r .sha256 <<<"$art")  $dir/rex.tgz" | sha256sum -c --quiet >&2
   tar -xzf "$dir/rex.tgz" -C "$dir"
   install -Dm755 "$dir/rex" "$bin"
-  echo "installed $("$bin" version | head -1); the server runs it from its next start" >&2
+  echo "installed $("$bin" version | head -1)" >&2
+  changed=1
 fi
 
-mkdir -p ~/.config/systemd/user
-cat >~/.config/systemd/user/rex.service <<'UNIT'
-[Unit]
+unit=~/.config/systemd/user/rex.service
+mkdir -p "${unit%/*}"
+new="[Unit]
 Description=Rex server
 
 [Service]
-ExecStart=%h/.local/bin/rex server run
+ExecStart=%h/.local/bin/rex server run --tailscale --tailscale-hostname $host
 Restart=on-failure
 
 [Install]
-WantedBy=default.target
-UNIT
+WantedBy=default.target"
+if [ "$(cat "$unit" 2>/dev/null)" != "$new" ]; then
+  printf '%s\n' "$new" >"$unit"
+  changed=1
+fi
+# The service's server, never one the CLI would start on its own.
+rx() {
+  "$bin" --autostart=false "$@"
+}
+up() {
+  for _ in $(seq 20); do
+    rx server status >/dev/null 2>&1 && return
+    sleep 1
+  done
+  echo "Rex on $host did not start; see: journalctl --user -u rex.service" >&2
+  exit 1
+}
+
 systemctl --user daemon-reload
 systemctl --user enable --now rex.service 2>/dev/null
 "$bin" terminfo setup >/dev/null
+up
+
+# A restart ends every program in Rex, so it waits until no session is left.
+if [ -n "$changed" ]; then
+  if [ "$(rx ls --json | jq '.sessions | length')" -eq 0 ]; then
+    systemctl --user restart rex.service
+    sleep 1
+    up
+  else
+    echo "Rex on $host runs the old setup until: systemctl --user restart rex.service (ends its sessions)" >&2
+  fi
+fi
 
 grep -qs REX_SESSION ~/.bashrc || cat >>~/.bashrc <<'RC'
 
 # Rex starts terminals in the passwd shell, which every new Outpost instance resets to bash.
 [[ $- == *i* && -n ${REX_SESSION:-} ]] && exec zsh -l
 RC
-echo "/run/user/$(id -u)/rex/server.sock"
+# A node coming up reports running, or the sign-in it waits for, within seconds.
+for _ in $(seq 20); do
+  st=$(rx server status --json | jq -c .tailscale)
+  [ "$(jq -r '.https.url != null or (.state != "running" and .auth_url != null)' <<<"$st")" = false ] || break
+  sleep 1
+done
+echo "$st"
 EOF
   ) || return 1
 
-  # The forward admits only clients that present this token; see its source.
-  dir=~/Library/Application\ Support/outpost-rex-forward
-  mkdir -p -m 700 "$dir" || return 1
-  [[ -s $dir/$host.token ]] || (umask 077 && openssl rand -hex 16 >"$dir/$host.token") || return 1
-  token=$(<"$dir/$host.token")
-
-  src=${functions_source[outpost-rex]:A:h:h}/scripts/outpost-rex-forward
-  bin=$dir/outpost-rex-forward
-  if [[ ! -x $bin || -n $(find "$src" -newer "$bin" -type f) ]]; then
-    (cd "$src" && go build -o "$bin" .) || return 1
+  url=$(jq -r '.https.url // empty' <<<"$st")
+  if [[ -z $url ]]; then
+    echo "Sign $host's Rex in to the tailnet: $(jq -r '.auth_url // "no sign-in link yet; rerun"' <<<"$st")" >&2
+    return 1
   fi
-
-  label=dotfiles.rex-forward.$host
-  plist=~/Library/LaunchAgents/$label.plist
-  tmp=$(mktemp) || return 1
-  plutil -create xml1 "$tmp" &&
-    plutil -insert Label -string "$label" "$tmp" &&
-    plutil -insert ProgramArguments -json "$(jq -nc --arg b "$bin" --arg h "$host" --arg p "$port" --arg s "$sock" '[$b, $h, $p, $s]')" "$tmp" &&
-    plutil -insert StandardErrorPath -string ~/Library/Logs/$label.log "$tmp" &&
-    plutil -insert EnvironmentVariables -json "$(jq -nc --arg p "${commands[cloudflared]:h}:/usr/bin:/bin" '{PATH: $p}')" "$tmp" &&
-    plutil -insert RunAtLoad -bool true "$tmp" &&
-    plutil -insert KeepAlive -bool true "$tmp" || { rm -f "$tmp"; return 1; }
-  # A rebuilt binary also needs a restart, which only a changed plist gets.
-  if [[ $bin -nt $plist ]] || ! cmp -s "$tmp" "$plist"; then
-    mv "$tmp" "$plist"
-    launchctl bootout "gui/$UID/$label" 2>/dev/null
-  else
-    rm -f "$tmp"
+  if [[ ! -s /etc/resolver/${url#*.} ]]; then
+    echo "Resolve the tailnet's names first: sudo mkdir -p /etc/resolver && echo 'nameserver 100.100.100.100' | sudo tee /etc/resolver/${url#*.}" >&2
+    return 1
   fi
-  launchctl print "gui/$UID/$label" >/dev/null 2>&1 || launchctl bootstrap "gui/$UID" "$plist" || return 1
+  rex hosts edit "$host" --endpoint "$url" >/dev/null 2>&1 ||
+    rex hosts add "$host" "$url" --icon server >/dev/null || return 1
 
-  rex hosts edit "$host" --endpoint "http://$token@127.0.0.1:$port" >/dev/null 2>&1 ||
-    rex hosts add "$host" "http://$token@127.0.0.1:$port" --icon server >/dev/null || return 1
-
-  # The Rex app keeps hosts of its own, read only at launch, that no CLI or
-  # config reaches, so write this one into its private store. Stop at a format
-  # this doesn't know rather than guess.
-  local servers
-  tmp=$(mktemp) || return 1
-  defaults export com.superlogical.rex "$tmp" &&
-    servers=$(/usr/libexec/PlistBuddy -c 'Print :RexSync.servers' "$tmp" 2>/dev/null)
-  rm -f "$tmp"
-  servers=${servers:-'{"formatVersion":1,"records":[]}'}
-  if ! jq -e '.formatVersion == 1' <<<"$servers" >/dev/null 2>&1; then
-    echo "Add $host in the Rex app by hand (Add Remote Host…): its host store changed format" >&2
-  elif ! jq -e --arg h "$host" --arg l "http://$token@127.0.0.1:$port" \
-    'any(.records[]; .name == $h and .locators == [$l])' <<<"$servers" >/dev/null; then
-    servers=$(jq -c --arg h "$host" --arg t "$token" --arg u "http://127.0.0.1:$port" --arg id "$(uuidgen)" '
-      (first(.records[] | select(.name == $h) | .id) // $id) as $id
-      | .records = [.records[] | select(.name != $h)] + [{
-          id: $id, name: $h, icon: "server", preferredAccount: $t, preferredURL: $u,
-          locators: ["http://\($t)@\($u | ltrimstr("http://"))"]}]' <<<"$servers") &&
-      defaults write com.superlogical.rex RexSync.servers -data "$(printf %s "$servers" | xxd -p | tr -d '\n')" &&
-      echo "Added $host to the Rex app; quit and reopen it to see the host" >&2
-  fi
-
-  # The forward retries every 10s, so give it a couple of rounds.
-  local i
   for i in {1..30}; do
     rex -S "$host" server status >/dev/null 2>&1 && return
     sleep 1
   done
-  echo "Rex on $host is unreachable at 127.0.0.1:$port" >&2
+  echo "Rex on $host is unreachable at $url; check the tailnet policy lets this Mac reach it" >&2
   return 1
 }
 
-# Make an Outpost instance the Herdr machine of the same name. hc installs itself
-# in ~/.local/bin there, on the data disk, and like Rex its terminals start in
-# the image's bash, so hand them to zsh too. A machine added for an instance
-# since replaced stays bound to that instance's core, so add it again.
-# Usage: outpost-hc [host]
-outpost-hc() {
-  emulate -L zsh
-  local host=${1:-outpost} hostname machine i
-  hostname=$(ssh "$host" 'hostname; grep -qs HC_TERMINAL_ID ~/.bashrc || cat >>~/.bashrc' <<'RC'
-
-# Herdr starts terminals in the passwd shell, which every new Outpost instance resets to bash.
-[[ $- == *i* && -n ${HC_TERMINAL_ID:-} ]] && exec zsh -l
-RC
-  ) || return 1
-
-  machine=$(herdr-core machine ls --json | jq -c --arg h "$host" '.machines[] | select(.name == $h)') || return 1
-  if [[ -n $machine && $(jq -r .host <<<"$machine") != $hostname ]]; then
-    herdr-core machine rm "$host" >/dev/null || return 1
-    machine=
-  fi
-  if [[ -z $machine ]]; then
-    herdr-core machine add "$host" --install >/dev/null || return 1
-  elif [[ $(jq -r .version <<<"$machine") != $(herdr-core --version | awk '{ print $2 }') ]]; then
-    herdr-core machine update "$host" >/dev/null || return 1
-  fi
-
-  for i in {1..30}; do
-    [[ $(herdr-core machine ls --json | jq -r --arg h "$host" '.machines[] | select(.name == $h) | .state') == connected ]] && return
-    sleep 1
-  done
-  echo "Herdr can't reach $host: $(herdr-core machine ls --json | jq -r --arg h "$host" '.machines[] | select(.name == $h) | .state')" >&2
-  return 1
-}
-
-# Wake an Outpost instance and bring it within reach of the terminal this runs
-# in: the Herdr machine in Herdr, the Rex server in Rex, and plain ssh elsewhere.
-# The Rex forward can't open a browser for Cloudflare Access, so an expired
-# token keeps it down until the login happens here.
+# Wake an Outpost instance and bring its Rex within reach.
 # Usage: outpost-up [name]
 outpost-up() {
   emulate -L zsh
@@ -209,13 +163,7 @@ outpost-up() {
   if ! grep -q '^Status *running$' <<<"$st" || grep -q '^Data disk *not ready$' <<<"$st"; then
     outpost claim $name --instance-type e6-standard-8 || return 1
   fi
-  if [[ -n ${HC_TERMINAL_SOCKET:-} ]]; then
-    outpost-hc "$host" || return 1
-  elif [[ -n ${REX_SESSION:-} ]]; then
-    outpost-rex "$host" || return 1
-  else
-    ssh "$host" true || return 1
-  fi
+  outpost-rex "$host" || return 1
   echo "$host ready"
 }
 
