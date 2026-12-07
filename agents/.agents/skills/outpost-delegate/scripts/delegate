@@ -113,10 +113,7 @@ pool() {
 
 # Ticks task $1's worker step on this session's trail.
 tick() {
-  local n
-  n=$(cairn show --json | jq -r --arg h "$HOST" --arg t "$1" 'select(.via == "session") |
-    first(.trail.steps[] | select(.kind == "worker" and .host == $h and .name == $t and (.done | not)) | .n) // empty')
-  [ -z "$n" ] || cairn "done" "$n" >/dev/null
+  cairn "done" "$HOST/$1" >/dev/null
 }
 
 # The coordinator's own REX_SESSION and REX_BLOCK name local resources, so they
