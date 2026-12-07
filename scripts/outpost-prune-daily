@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Run daily by launchd (scripts/outpost-prune-schedule.sh): prunes what is done
-# on outpost. It skips a day when that would need a login or a running instance,
+# on every running outpost host. It skips a day when that would need a login,
 # since nothing here may prompt.
 source ~/.paths
 # Rex puts its CLI on PATH only in its own terminals.
@@ -9,5 +9,4 @@ date
 for app in outpost-api.dcard.io outpost-ssh.dcard.io; do
   cloudflared access token --app "https://$app" >/dev/null 2>&1 || { echo "skip: no login to $app"; exit 0; }
 done
-outpost status | grep -q '^Status *running$' || { echo "skip: outpost is not running"; exit 0; }
 exec ~/.agents/skills/outpost-delegate/scripts/delegate prune --apply

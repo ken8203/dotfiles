@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016,SC2029  # remote scripts expand on outpost
 # The mechanical steps of outpost-delegate: ssh carries files and git; each
-# worker is a Rex session on outpost's Rex server, reached over the tailnet.
+# worker is a Rex session on its outpost host's Rex server, reached over the tailnet.
 set -euo pipefail
 
-HOST=outpost
+# The outpost host a command acts on: an ssh host and Rex host label alike,
+# outpost for the unnamed disk and outpost-<name> for disk <name>.
+HOST=''
 ROOT=/home/outpost/code
 DIR=$(cd "$(dirname "$0")" && pwd)
 # Each worker runs in a cgroup of its own. systemd-oomd kills a whole cgroup,
@@ -18,14 +20,18 @@ TERM_API=com.superlogical.terminal
 usage() {
   cat >&2 <<'EOF'
 usage:
-  delegate start <task> --brief <dir> --model <m> --effort <e> [--kind claude|codex]
+  delegate --host <h> start <task> --brief <dir> --model <m> --effort <e> [--kind claude|codex]
                  [--repo <local-repo> [--clone <abs>] [--branch <b> [--base <rev>]]]
-  delegate read <task>
-  delegate followup <task> <review-file>
-  delegate reply <task> <text>
-  delegate collect <task> <local-dir>
-  delegate clean <task>
-  delegate prune [--apply]
+  delegate [--host <h>] read <task>
+  delegate [--host <h>] followup <task> <review-file>
+  delegate [--host <h>] reply <task> <text>
+  delegate [--host <h>] collect <task> <local-dir>
+  delegate [--host <h>] clean <task>
+  delegate [--host <h>] prune [--apply]
+  delegate hosts
+  delegate setup-host <h> --from <src> [<repo>...]
+A task's host defaults to its worker step on this session's trail; prune
+defaults to every running host.
 EOF
   exit 2
 }
@@ -43,7 +49,8 @@ stage=init
 trap '\''rc=$?; [ $rc -eq 0 ] || echo "delegate: failed at $stage" >&2'\'' EXIT
 '$1
   shift
-  ssh "$HOST" "bash -c $(printf %q "$script") _ $(printf '%q ' "$@")"
+  # printf with no args would still pass one empty arg.
+  ssh "$HOST" "bash -c $(printf %q "$script") _ ${*+$(printf '%q ' "$@")}"
 }
 
 # A task's record, written at start.
@@ -62,6 +69,46 @@ trail() {
     name=$1
   fi
   echo "$name"
+}
+
+# The host of task $1's worker step on this session's trail, an unticked one first.
+task_host() {
+  cairn show --json 2>/dev/null | jq -r --arg t "$1" 'select(.via == "session") |
+    [.trail.steps[] | select(.kind == "worker" and .name == $t)] | (map(select(.done | not)) + reverse)[0].host // empty'
+}
+
+# The disk name outpost's CLI knows host $1 by: empty for the unnamed disk.
+disk() {
+  [ "$1" = outpost ] || echo "${1#outpost-}"
+  true
+}
+
+# The pool: one line per Outpost disk, scaled by the user with outpost-up and
+# outpost delete, from outpost's own list and status:
+#   <host> <status> <cpu>/<vcpus> <load1> <used>/<total memory> <agents> <busy agents>
+# Only a running host has figures; the others show -.
+pool() {
+  local name inst st
+  outpost list | awk 'NR > 1 {print $1, $NF}' | while read -r name inst; do
+    [ "$name" != - ] || name=''
+    if [ "$inst" = - ]; then
+      echo "outpost${name:+-$name} released - - - - -"
+      continue
+    fi
+    # shellcheck disable=SC2086  # the unnamed disk takes no argument
+    st=$(outpost status $name </dev/null 2>/dev/null) || st=''
+    awk -v h="outpost${name:+-$name}" '
+      /^Status/ { status = $2 }
+      /^CPU/ { cpu = $2 "/" $4 }
+      /^Load/ { load = $2 }
+      /^Memory/ { mem = $2 "/" $5 $6 }
+      agents && NF { n++; if ($4 == "busy") busy++ }
+      /^AGENT/ { agents = 1 }
+      END {
+        if (status == "running") printf "%s running %s %s %s %d %d\n", h, cpu, load, mem, n, busy
+        else printf "%s %s - - - - -\n", h, status ? status : "unknown"
+      }' <<<"$st"
+  done
 }
 
 # Ticks task $1's worker step on this session's trail.
@@ -191,12 +238,14 @@ cmd_start() {
   [ $# -eq 0 ] && [ -n "$kind" ] && [ -n "$model" ] && [ -n "$effort" ] || usage
   [ -z "$branch" ] || [ -n "$repo" ] || usage
   [ -f "$brief/brief.md" ] || die "$brief/brief.md not found"
+  [ -n "$HOST" ] || die "start needs --host"
+  [ -z "$(task_host "$task")" ] || die "this session's trail already has a worker $task"
   local trail
   trail=$(trail "$task")
 
   local args
   agent_args "$kind" "$model" "$effort"
-  rx ls >/dev/null || die "Rex on $HOST is unreachable; run outpost-up"
+  rx ls >/dev/null || die "Rex on $HOST is unreachable; run outpost-up $(disk "$HOST")"
 
   local base_sha='' cwd=$ROOT/delegate/$task
   if [ -n "$repo" ]; then
@@ -267,7 +316,8 @@ Read $skill in full, including its Principles index, before any work. $prompt"
   # started. Startup hooks hold a new agent briefly; a trust prompt holds it
   # until the timeout.
   cairn add "worker $HOST/$task" >/dev/null
-  await "$task" working,blocked,done,error | jq -c --arg cwd "$cwd" --arg trail "$trail" '{cwd: $cwd, trail: $trail} + .'
+  await "$task" working,blocked,done,error |
+    jq -c --arg host "$HOST" --arg cwd "$cwd" --arg trail "$trail" '{host: $host, cwd: $cwd, trail: $trail} + .'
 }
 
 cmd_read() {
@@ -352,6 +402,68 @@ merged=$(gh pr list --head "$b" --state merged --json mergedAt,headRepository --
     drop_worktree "$clone" "$clone.$1" "$1" ${merged:+"$merged"}
   fi
   echo "cleaned $1"
+}
+
+# Logins a new host takes from an existing one. Claude and Codex rotate their
+# refresh tokens, so two hosts can't share theirs; they log in with outpost login.
+LOGINS=(.config/gcloud .config/gh/hosts.yml .posthog .sentryclirc)
+
+# Brings host $1 level with host $2: its logins, a main clone of each of $2's
+# (or of the repos named), and Claude's folder trust for each and for ~/code.
+cmd_setup_host() {
+  [ $# -ge 3 ] && [ "$2" = --from ] || usage
+  local dst=$1 src=$3
+  shift 3
+  [ "$dst" != "$src" ] || die "--from must name another host"
+
+  HOST=$src
+  local repos
+  repos=$(remote '
+stage="list clones"
+cd '"$ROOT"'
+for c in */; do
+  c=${c%/}
+  [ -d "$c/.git" ] || continue
+  [ $# -eq 0 ] || [[ " $* " == *" $c "* ]] || continue
+  echo "$c $(git -C "$c" remote get-url origin | sed -E "s#(\.git)?/*\$##; s#.*[:/]([^/]+/[^/]+)\$#\1#")"
+done' "$@")
+  [ -n "$repos" ] || die "no main clone to copy from $src"
+
+  remote '
+stage="pack logins"
+cd ~
+have=()
+for p in "$@"; do
+  if [ -e "$p" ]; then have+=("$p"); else echo "not on '"$src"': $p" >&2; fi
+done
+tar -cf - --exclude=.config/gcloud/logs "${have[@]}"
+' "${LOGINS[@]}" | { HOST=$dst; remote 'stage="unpack logins"; tar -C ~ -xf -'; }
+
+  HOST=$dst
+  remote '
+mkdir -p '"$ROOT"'
+cd '"$ROOT"'
+trust=('"$ROOT"')
+while read -r c repo; do
+  if [ -d "$c/.git" ]; then
+    echo "have $c"
+  else
+    stage="clone $repo"
+    gh repo clone "$repo" "$c" -- -q </dev/null
+    echo "cloned $c"
+  fi
+  trust+=("$PWD/$c")
+done <<<"$1"
+stage=trust
+f=~/.claude.json
+[ -f "$f" ] || echo "{}" >"$f"
+jq "reduce \$ARGS.positional[] as \$p (.; .projects[\$p].hasTrustDialogAccepted = true)" \
+  --args "${trust[@]}" <"$f" >"$f.tmp"
+# cat keeps the file its mode.
+cat "$f.tmp" >"$f"
+rm "$f.tmp"
+echo "trusted ${#trust[@]} folders"
+' "$repos"
 }
 
 # One line per worktree under ~/code of every main clone:
@@ -497,22 +609,16 @@ done
 ' "$@"
 }
 
-cmd_prune() {
-  local apply=''
-  case $#:${1:-} in
-    0:) ;;
-    1:--apply) apply=1 ;;
-    *) usage ;;
-  esac
-
-  local names reach=1
+# Prunes $HOST, with $1 for real, adding what it prunes to $pruned.
+prune_host() {
+  local apply=$1 names reach=1
   if ! names=$(rx ls --json 2>/dev/null | jq -r '.sessions[].label'); then
     echo "delegate: Rex on $HOST unreachable; workers count as unknown" >&2
     reach=''
   fi
 
   # The scan comes in on fd 3, since ssh and rex in the loop read stdin.
-  local verdict name task clone path branch pr reason state pruned=0 done_tasks=()
+  local verdict name task clone path branch pr reason state done_tasks=()
   while read -r verdict name task clone path branch pr reason <&3; do
     if [ "$verdict" = prune ]; then
       state=unknown
@@ -564,6 +670,36 @@ cmd_prune() {
   done 3< <(if [ -n "$reach" ]; then
     prune_leftovers "$apply" "$(tr '\n' ' ' <<<"${names-}")"
   else echo "skip leftovers rex-unreachable"; fi)
+}
+
+# The pool, with whether each running host's Rex answers: a host scaled up but
+# not yet set up has none, or none the Mac can reach.
+cmd_hosts() {
+  [ $# -eq 0 ] || usage
+  local h status rest rex
+  {
+    echo "HOST STATUS REX CPU LOAD1 MEMORY AGENTS BUSY"
+    pool | while read -r h status rest; do
+      rex=-
+      [ "$status" != running ] || { HOST=$h rx --timeout 5s ls </dev/null >/dev/null 2>&1 && rex=ok || rex=unreachable; }
+      echo "$h $status $rex $rest"
+    done
+  } | column -t
+}
+
+cmd_prune() {
+  local apply='' pruned=0 hosts
+  case $#:${1:-} in
+    0:) ;;
+    1:--apply) apply=1 ;;
+    *) usage ;;
+  esac
+  hosts=${HOST:-$(pool | awk '$2 == "running" {print $1}')}
+  [ -n "$hosts" ] || echo "delegate: no outpost host is running" >&2
+  for HOST in $hosts; do
+    echo "== $HOST"
+    prune_host "$apply"
+  done
 
   if [ -n "$apply" ]; then
     echo "pruned $pruned"
@@ -572,10 +708,21 @@ cmd_prune() {
   fi
 }
 
+if [ "${1:-}" = --host ]; then
+  [ $# -ge 2 ] || usage
+  HOST=$2
+  shift 2
+fi
 [ $# -ge 1 ] || usage
 cmd=$1
 shift
 case $cmd in
-  start | read | followup | reply | collect | clean | prune) "cmd_$cmd" "$@" ;;
+  start | prune | hosts | setup-host) "cmd_${cmd/-/_}" "$@" ;;
+  read | followup | reply | collect | clean)
+    [ $# -ge 1 ] || usage
+    HOST=${HOST:-$(task_host "$1")}
+    [ -n "$HOST" ] || die "no worker $1 on this session's trail; pass --host"
+    "cmd_$cmd" "$@"
+    ;;
   *) usage ;;
 esac
