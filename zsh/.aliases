@@ -43,9 +43,11 @@ alias rd="revdiff"
 # the release channel this Mac runs, as a systemd user service, and the bash
 # login shell of the image hands Rex terminals to zsh, since chsh needs root and
 # dies with the instance. The server joins the tailnet as its own node, named
-# after the host; its node state also lives on the data disk, so it keeps its
-# address. MagicDNS stays off here, so the tailnet's names resolve through
-# /etc/resolver only.
+# after the host and tagged tag:outpost, so the tailnet policy grants every host
+# at once; its node state also lives on the data disk, so it keeps its address.
+# A tagged node has no owner for Rex to admit by default, so Rex admits the
+# tailnet members the policy lets reach it. MagicDNS stays off here, so the
+# tailnet's names resolve through /etc/resolver only.
 # Usage: outpost-rex [host]
 outpost-rex() {
   emulate -L zsh
@@ -74,7 +76,7 @@ new="[Unit]
 Description=Rex server
 
 [Service]
-ExecStart=%h/.local/bin/rex server run --tailscale --tailscale-hostname $host
+ExecStart=%h/.local/bin/rex server run --tailscale --tailscale-hostname $host --tailscale-advertise-tag tag:outpost --tailscale-allow-tailnet-members
 Restart=on-failure
 
 [Install]
@@ -143,7 +145,7 @@ EOF
     rex -S "$host" server status >/dev/null 2>&1 && return
     sleep 1
   done
-  echo "Rex on $host is unreachable at $url; check the tailnet policy lets this Mac reach it" >&2
+  echo "Rex on $host is unreachable at $url; check the tailnet policy grants this Mac tag:outpost" >&2
   return 1
 }
 

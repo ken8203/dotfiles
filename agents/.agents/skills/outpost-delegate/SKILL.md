@@ -148,8 +148,8 @@ Worktrees outside `~/code` (such as Orca's), worktrees whose branch has no PR, a
 
 When the hosts are all busy, the user adds one; each step but the last is theirs or needs their browser:
 
-1. `outpost-up <name>` claims an instance for a new disk `<name>`, installs Rex there, and joins it to the tailnet as `outpost-<name>`.
-2. Add the node to the tailnet ACL (host alias, grant `dst`, tests) and to the Rex app's Remote Hosts.
+1. `outpost-up <name>` claims an instance for a new disk `<name>`, installs Rex there, and joins it to the tailnet as `outpost-<name>`, tagged `tag:outpost`, which the tailnet policy already grants. The first time it prints a sign-in link instead: the user opens it, then reruns `outpost-up <name>`.
+2. Add the host to the Rex app's Remote Hosts, to follow its workers there.
 3. On the host, clone the dotfiles to `~/dotfiles` and run `install.sh`, which also installs pstack.
 4. `outpost login claude <name>`, and `outpost login codex <name>` for Codex workers. Their refresh tokens rotate, so they can't be copied from another host.
 5. `scripts/delegate setup-host outpost-<name> --from outpost [<repo>...]` copies gcloud (ADC and configurations included), gh, PostHog, and Sentry logins from the other host, clones each of its main clones (or the repos named) into `~/code`, and trusts them and `~/code` for Claude. It names any login the other host lacks.
