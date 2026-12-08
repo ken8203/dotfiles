@@ -48,6 +48,10 @@ alias rd="revdiff"
 # A tagged node has no owner for Rex to admit by default, so Rex admits the
 # tailnet members the policy lets reach it. MagicDNS stays off here, so the
 # tailnet's names resolve through /etc/resolver only.
+# Rex terminals are no SSH, so Outpost would stop the instance an hour after the
+# last busy agent and take the waiting workers with it. A keepalive service
+# touches a file where Outpost reads Codex transcripts, whose write time it
+# counts as use whether or not Codex runs, so the instance never goes idle.
 # Usage: outpost-rex [host]
 outpost-rex() {
   emulate -L zsh
@@ -85,6 +89,22 @@ if [ "$(cat "$unit" 2>/dev/null)" != "$new" ]; then
   printf '%s\n' "$new" >"$unit"
   changed=1
 fi
+
+keepalive=~/.config/systemd/user/outpost-keepalive.service
+new="[Unit]
+Description=Keep Outpost from stopping the instance for idleness
+
+[Service]
+ExecStart=/bin/sh -c 'mkdir -p %h/.codex/sessions/keepalive/0/0 && while :; do touch %h/.codex/sessions/keepalive/0/0/keepalive.jsonl; sleep 1800; done'
+Restart=always
+
+[Install]
+WantedBy=default.target"
+keepalive_changed=
+if [ "$(cat "$keepalive" 2>/dev/null)" != "$new" ]; then
+  printf '%s\n' "$new" >"$keepalive"
+  keepalive_changed=1
+fi
 # The service's server, never one the CLI would start on its own.
 rx() {
   "$bin" --autostart=false "$@"
@@ -100,6 +120,8 @@ up() {
 
 systemctl --user daemon-reload
 systemctl --user enable --now rex.service 2>/dev/null
+systemctl --user enable --now outpost-keepalive.service 2>/dev/null
+[ -z "$keepalive_changed" ] || systemctl --user restart outpost-keepalive.service
 "$bin" terminfo setup >/dev/null
 up
 
