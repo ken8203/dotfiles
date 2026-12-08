@@ -17,11 +17,11 @@ rex.action{
 
 rex.bind("ctrl+cmd+p", "cairn")
 
--- The server's environment lacks the login PATH that delegate's ssh, jq and
--- rex calls need, hence sourcing ~/.paths.
+-- The server's environment lacks the login PATH that cairn's ssh and rex
+-- calls need, hence sourcing ~/.paths.
 local prune_script = [==[
 source ~/.paths
-d=~/.agents/skills/outpost-delegate/scripts/delegate
+d=~/.local/bin/cairn
 print 'Scanning outpost hosts…'
 out=$("$d" prune 2>&1); rc=$?
 print -r -- "$out" | sed $'s/^skip .*/\e[33m&\e[0m/'
@@ -36,7 +36,7 @@ read -sk1 '?Press any key to close'
 rex.action{
   name = "outpost_prune",
   title = "Prune Outpost",
-  description = "Float a dry run of `delegate prune` on every running outpost host, and apply it on confirmation.",
+  description = "Float a dry run of `cairn prune` on every running machine, and apply it on confirmation.",
   keywords = "delegate worker worktree merged clean",
   run = function()
     local _, err = rex.session.new_layer{
