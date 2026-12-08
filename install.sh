@@ -13,7 +13,7 @@ PACKAGES="zsh git tmux starship vim bat revdiff agents"
 
 case "$OS" in
   Darwin)
-    PACKAGES="$PACKAGES ghostty rex"
+    PACKAGES="$PACKAGES ghostty rex cairn"
     "$DOTFILES_DIR/scripts/packages-macos.sh"
     ;;
   Linux)
@@ -31,9 +31,11 @@ cd "$DOTFILES_DIR"
 # shellcheck disable=SC2086 # $PACKAGES is a deliberate argument list
 stow --target="$HOME" $PACKAGES
 
+# Every machine that takes workers runs cairn too.
+echo "Installing cairn..."
+"$DOTFILES_DIR/scripts/cairn-install.sh"
+
 if [ "$OS" = Darwin ]; then
-  echo "Installing cairn..."
-  "$DOTFILES_DIR/scripts/cairn-install.sh"
   echo "Building outpost-top..."
   "$DOTFILES_DIR/scripts/outpost-top-install.sh"
   echo "Scheduling the daily outpost prune..."

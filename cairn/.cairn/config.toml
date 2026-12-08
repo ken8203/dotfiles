@@ -1,0 +1,16 @@
+# cairn's machines and how it runs workers there: `cairn skills get dispatch`.
+
+[dispatch]
+# A non-interactive ssh's PATH has no ~/.local/bin.
+cairn = "~/.local/bin/cairn"
+prompt = "You are a poteto-mode delegate; the coordinator owns the playbook. Read the newest ~/.claude/plugins/cache/*/pstack/*/skills/poteto-mode/SKILL.md in full, including its Principles index, before any work. Read {brief} and follow it."
+# Claude and Codex rotate their refresh tokens, so they log in on each machine instead.
+logins = [".config/gcloud", ".config/gh/hosts.yml", ".posthog", ".sentryclirc"]
+
+[[pools]]
+name = "outpost"
+list = "outpost-pool"
+# systemd-oomd kills a whole cgroup, so each worker gets its own; over the cap the
+# kernel kills its largest process, and OOMPolicy=continue keeps the worker running.
+wrap = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+  "-p", "MemoryMax=10G", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", "--"]
