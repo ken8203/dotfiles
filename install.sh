@@ -34,6 +34,8 @@ stow --target="$HOME" $PACKAGES
 if [ "$OS" = Darwin ]; then
   echo "Installing cairn..."
   "$DOTFILES_DIR/scripts/cairn-install.sh"
+  echo "Building outpost-top..."
+  "$DOTFILES_DIR/scripts/outpost-top-install.sh"
   echo "Scheduling the daily outpost prune..."
   "$DOTFILES_DIR/scripts/outpost-prune-schedule.sh"
 fi
