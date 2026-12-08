@@ -50,3 +50,21 @@ rex.action{
 }
 
 rex.bind("ctrl+cmd+o", "outpost_prune")
+
+rex.action{
+  name = "outpost_top",
+  title = "Outpost Load",
+  description = "Float a live dashboard of every outpost host's CPU, load, memory and coding agents.",
+  keywords = "outpost status cpu memory load top agents",
+  run = function()
+    local _, err = rex.session.new_layer{
+      bounds = { 0.1, 0.1, 0.8, 0.7 },
+      focus = true,
+      layout = { block = { flavor = "com.superlogical.terminal.shell", label = "outpost-top",
+        options = { command = { "/bin/zsh", "-c", "source ~/.paths; exec ~/.local/bin/outpost-top" } } } },
+    }
+    if err ~= nil then error(err, 0) end
+  end,
+}
+
+rex.bind("ctrl+cmd+l", "outpost_top")

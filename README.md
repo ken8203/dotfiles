@@ -68,8 +68,9 @@ dotfiles/
 ├── revdiff/.config/revdiff/config
 ├── agents/{.claude/CLAUDE.md, .codex/AGENTS.md, .agents/}
 ├── rex/.config/rex/init.lua
+├── outpost-top/app.ts
 ├── vim/.vimrc, .vim/
-└── scripts/packages-{macos,linux}.sh, skills-restore.sh, cairn-install.sh
+└── scripts/packages-{macos,linux}.sh, skills-restore.sh, cairn-install.sh, outpost-top-install.sh
 ```
 
 ## Skills
@@ -131,6 +132,15 @@ PRs and steps across repos. `install.sh` installs it on macOS through
 `scripts/cairn-install.sh`, which builds it into `~/.local/bin` and runs `cairn setup` to
 install its Claude Code and Codex plugin; the Rex action that floats its panel
 (<kbd>Ctrl</kbd>+<kbd>Cmd</kbd>+<kbd>P</kbd>) lives in `rex/.config/rex/init.lua`.
+
+## Outpost load
+
+`outpost-top/` is a [tui](https://tui-sdk.dev/) dashboard of every Outpost host's CPU, load,
+memory and coding agents, refreshed every 5 seconds from `outpost list` and `outpost status`.
+`install.sh` builds it on macOS into `~/.local/bin/outpost-top` through
+`scripts/outpost-top-install.sh`; the Rex action that floats it is
+<kbd>Ctrl</kbd>+<kbd>Cmd</kbd>+<kbd>L</kbd>. Press <kbd>r</kbd> to refresh and <kbd>q</kbd> or
+<kbd>Esc</kbd> to close.
 
 ## Stack
 
