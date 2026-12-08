@@ -13,4 +13,4 @@ A poteto-mode coordinator that delegates with the `outpost-delegate` skill maps 
 - Verification is the worker's own `/code-review` at the PR head, which its brief requires, plus your own read of the diff at that head. No separate verification worker runs.
 - Opening a PR becomes the worker's job, since it owns the draft PR.
 - Post a status digest each time `cairn wait` returns, not when asked.
-- A program's tracker is its cairn trail, which also lists its workers: join the trail before `delegate start`, and a session that takes the program over joins it with `cairn use`.
+- A program's tracker is its cairn trail, which also lists its workers: join the trail before `cairn worker start`, and a session that takes the program over joins it with `cairn use`.

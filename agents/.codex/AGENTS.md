@@ -22,7 +22,7 @@
 - 我只是問問題時，回答就好，不要動手改 code
 - 測試只跑跟改動相關的範圍，不要跑 full suite
 - PR scope 之外的問題開 issue 記錄，不要順手修
-- 推跨 PR／跨 repo 的工作鏈時用 `cairn` 記：trail 綁在目前的 agent session，第一個自己開的 PR、或第一個 `delegate start` 的 worker 會自動建一條並接上；worker 的狀態、PR 與提問由 `delegate` 和 `cairn wait` 寫進 trail，不用再手寫 note；要接手別的 session 的工作（含它的 worker）才用 `cairn use <name>` 明確綁上同一條。release、開 flag、deploy 這類非 PR 步驟或還沒開的 PR 用 `cairn add` 加、做完用 `cairn done "<步驟文字>"` 勾（不要用編號，編號會位移）；事先記的 PR 步驟開好後用 `cairn link "<步驟完整文字>" <PR>` 換掉，不要再另外 add，卡點或交接資訊用 `cairn note` 記
+- 推跨 PR／跨 repo 的工作鏈時用 `cairn` 記：trail 綁在目前的 agent session，第一個自己開的 PR、或第一個 `cairn worker start` 的 worker 會自動建一條並接上；worker 的狀態、PR 與提問由 `cairn worker` 和 `cairn wait` 寫進 trail，不用再手寫 note；要接手別的 session 的工作（含它的 worker）才用 `cairn use <name>` 明確綁上同一條。release、開 flag、deploy 這類非 PR 步驟或還沒開的 PR 用 `cairn add` 加、做完用 `cairn done "<步驟文字>"` 勾（不要用編號，編號會位移）；事先記的 PR 步驟開好後用 `cairn link "<步驟完整文字>" <PR>` 換掉，不要再另外 add，卡點或交接資訊用 `cairn note` 記
 - Debug 先查證據（Sentry／PostHog／logs）找 root cause；結論要有數據支持，不要純推論
 - 發 PR 前的流程是 `/rethink` → `/simplify`／`/code-review`／`/security-review`，每一步都依任務性質與難易度自行決定要不要跑：
   - `/rethink`：設計有取捨、或改動有一定規模時跑。另開全新 context 的 subagent 跑，讓它不帶實作過程的思路重新想做法；提案交給我挑，照我選的改完再往下
