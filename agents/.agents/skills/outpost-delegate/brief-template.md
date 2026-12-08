@@ -1,10 +1,10 @@
 # <task>: <one-line goal>
 
-You are a worker on outpost. A coordinator session on the user's local machine owns scope, decisions, and review. It reads only your signal, `REPORT.md`, and whatever you deliver below.
+You are a worker on an outpost host. A coordinator session on the user's local machine owns scope, decisions, and review. It reads only your signal, `REPORT.md`, and whatever you deliver below.
 
 ## Context
 
-<Why this task exists and what it is part of. Link `/home/outpost/code/delegate/<project>/common.md` when the initiative has one; read it first.>
+<Why this task exists and what it is part of. Name the shared context file beside this brief when the initiative has one; read it first.>
 
 ## Goal
 
@@ -38,7 +38,7 @@ Implement, always: before opening the PR, run `/simplify` (fallback `/simplify-r
 - Implement: commits on `<branch>`, grouped by meaning, pushed, with its draft PR green and its bot review comments handled. `REPORT.md` names the PR URL and its head SHA.
 - Research: the findings, with a source for every claim, go in `REPORT.md`.
 
-Then write `/home/outpost/code/delegate/<task>/REPORT.md`, last, once the work is finished:
+Then write `REPORT.md` beside this brief, last, once the work is finished:
 
 1. Outcome: done, partial, or blocked.
 2. What changed or what was found.
@@ -48,7 +48,7 @@ Then write `/home/outpost/code/delegate/<task>/REPORT.md`, last, once the work i
 Then report the outcome with one line the coordinator reads first. When there is a PR, the line starts with its URL and head SHA, which puts the PR on the coordinator's trail:
 
 ```bash
-/home/outpost/code/delegate/<task>/signal done "<PR URL> @ <sha>: <one line>"      # or partial
+cairn worker signal done "<PR URL> @ <sha>: <one line>"      # or partial
 ```
 
-When a decision outside this brief blocks you, ask instead of guessing: `signal blocked "<the question>"`, then end your turn. The answer arrives as your next turn; signal again when it is settled.
+When a decision outside this brief blocks you, ask instead of guessing: `cairn worker signal blocked "<the question>"`, then end your turn. The answer arrives as your next turn; signal again when it is settled.
