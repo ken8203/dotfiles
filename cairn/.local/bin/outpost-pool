@@ -1,0 +1,28 @@
+#!/bin/zsh
+# A cairn machine pool (see ~/.cairn/config.toml): prints each Outpost disk as a
+# machine, `outpost` for the unnamed disk and `outpost-<name>` for disk <name>,
+# with outpost's own load figures for a running one.
+set -euo pipefail
+
+outpost list | awk 'NR > 1 {print $1, $NF}' | while read -r name inst; do
+  [[ $name != - ]] || name=''
+  host=outpost${name:+-$name}
+  wake="outpost-up${name:+ $name}"
+  if [[ $inst == - ]]; then
+    jq -nc --arg h "$host" --arg w "$wake" '{name: $h, state: "released", wake: $w}'
+    continue
+  fi
+  st=$(outpost status ${name:+$name} </dev/null 2>/dev/null) || st=''
+  awk -v h="$host" -v w="$wake" '
+    /^Status/ { status = $2 }
+    /^CPU/ { cpus = $4 }
+    /^Load/ { load = $2 }
+    /^Memory/ { used = $2; total = $5 }
+    END {
+      if (!status) status = "unknown"
+      printf "{\"name\":\"%s\",\"state\":\"%s\",\"wake\":\"%s\"", h, status, w
+      if (status == "running" && cpus > 0)
+        printf ",\"load\":{\"os\":\"linux\",\"cpus\":%d,\"load1\":%s,\"mem_used\":%.0f,\"mem_total\":%.0f}", cpus, load, used * 2^30, total * 2^30
+      print "}"
+    }' <<<"$st"
+done | jq -s .
