@@ -13,7 +13,7 @@ When Rex on a host is unreachable, run `outpost-up [<name>]`, a zsh function. Wh
 
 ## The worker
 
-A worker is of the coordinator's own family: Claude Code delegates to Claude, and Codex to Codex (`--kind codex`). Its `--model` and `--effort` come from the playbook's line in `pstack-models.md` when pstack runs; otherwise a Claude worker gets `claude-opus-5-5` at `medium`, `high` for a hard task and `xhigh` for the hardest. Never use `fable`. A Codex worker's model is the user's call. The launch prompt in the config makes it a poteto-mode delegate.
+A worker is of the coordinator's own family: Claude Code delegates to Claude, and Codex to Codex (`--kind codex`). Its `--model` and `--effort` come from the playbook's line in `pstack-models.md` when pstack runs; otherwise a Claude worker gets `claude-opus-5-5` at `medium`, and `high` for a hard task; it never runs above `high`. Never use `fable`. A Codex worker's model is the user's call. The launch prompt in the config makes it a poteto-mode delegate.
 
 ## The brief
 
