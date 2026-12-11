@@ -10,16 +10,6 @@
       "installedAt": "2026-05-29T05:44:12.643Z",
       "updatedAt": "2026-11-02T07:11:25.985Z"
     },
-    "agent-browser": {
-      "source": "vercel-labs/agent-browser",
-      "sourceType": "github",
-      "sourceUrl": "https://github.com/vercel-labs/agent-browser.git",
-      "skillPath": "skills/agent-browser/SKILL.md",
-      "skillFolderHash": "aee3afd3dd9c879a14816dd6dca77c938f8c9c10",
-      "pluginName": "agent-browser",
-      "installedAt": "2026-05-29T05:44:14.265Z",
-      "updatedAt": "2026-11-02T07:11:31.205Z"
-    },
     "sentry-cli": {
       "source": "cli.sentry.dev",
       "sourceType": "well-known",
