@@ -185,7 +185,7 @@ outpost-up() {
   # mounting the disk, where ssh only times out, so leave that to claim to report.
   st=$(outpost status $name)
   if ! grep -q '^Status *running$' <<<"$st" || grep -q '^Data disk *not ready$' <<<"$st"; then
-    outpost claim $name --instance-type e6-standard-8 || return 1
+    outpost claim $name --instance-type e6-standard-16 || return 1
   fi
   outpost-rex "$host" || return 1
   echo "$host ready"
