@@ -69,8 +69,19 @@ if [ "$("$bin" version 2>/dev/null | sed -n 's/^commit: //p')" != "$(jq -r .comm
   curl -fsSL --retry 3 -o "$dir/rex.tgz" "$(jq -r .downloadUrl <<<"$art")"
   echo "$(jq -r .sha256 <<<"$art")  $dir/rex.tgz" | sha256sum -c --quiet >&2
   tar -xzf "$dir/rex.tgz" -C "$dir"
-  install -Dm755 "$dir/rex" "$bin"
+  # Tailscale support is a companion binary, rex-net-tailscale.
+  find "$dir" -maxdepth 1 -type f \( -name rex -o -name 'rex-net-*' \) -exec install -Dm755 -t "${bin%/*}" {} +
   echo "installed $("$bin" version | head -1)" >&2
+  changed=1
+fi
+
+# Rex keeps its state per machine, and a new instance is a new machine: without this
+# it would start with no sessions and a new tailnet node. The disk is only ever on
+# one instance, so the new one takes the state over.
+state=~/.local/state/rex
+if [ -d "$state" ] && ! cmp -s /etc/machine-id "$state/outpost-machine-id"; then
+  rm -f "$state/machine-owner"
+  cp /etc/machine-id "$state/outpost-machine-id"
   changed=1
 fi
 
