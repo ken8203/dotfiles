@@ -1,7 +1,8 @@
 #!/bin/zsh
 # A cairn machine pool (see ~/.cairn/config.toml): prints each Outpost disk as a
 # machine, `outpost` for the unnamed disk and `outpost-<name>` for disk <name>,
-# with outpost's own load figures for a running one.
+# with outpost's own load figures for a running one. A named disk with no
+# instance is retired, so it is left out until `outpost-up <name>` claims it.
 set -euo pipefail
 
 outpost list | awk 'NR > 1 {print $1, $NF}' | while read -r name inst; do
@@ -9,6 +10,7 @@ outpost list | awk 'NR > 1 {print $1, $NF}' | while read -r name inst; do
   host=outpost${name:+-$name}
   wake="outpost-up${name:+ $name}"
   if [[ $inst == - ]]; then
+    [[ -z $name ]] || continue
     jq -nc --arg h "$host" --arg w "$wake" '{name: $h, state: "released", wake: $w}'
     continue
   fi

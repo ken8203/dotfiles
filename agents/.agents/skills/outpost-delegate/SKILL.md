@@ -7,7 +7,7 @@ The local session is the **coordinator**; an agent on an outpost **host** is the
 
 ## Hosts
 
-There is one host per Outpost disk: `outpost` for the unnamed disk and `outpost-<name>` for disk `<name>`, each both an ssh host and a Rex host the Mac reaches over the tailnet. The pool `outpost` in `~/.cairn/config.toml` lists them through `outpost-pool`, so `cairn machines` shows every disk, and `cairn worker start` without `--machine` takes the least busy running one. The user follows workers in the Rex app.
+There is one host per Outpost disk: `outpost` for the unnamed disk and `outpost-<name>` for disk `<name>`, each both an ssh host and a Rex host the Mac reaches over the tailnet. The pool `outpost` in `~/.cairn/config.toml` lists them through `outpost-pool`, so `cairn machines` shows `outpost` and every named disk that has an instance, and `cairn worker start` without `--machine` takes the least busy running one. The user follows workers in the Rex app.
 
 When Rex on a host is unreachable, run `outpost-up [<name>]`, a zsh function. When the instance is stopped or released, hand back to the user: claiming an instance is their call.
 
