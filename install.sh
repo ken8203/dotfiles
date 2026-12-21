@@ -58,6 +58,15 @@ if command -v claude >/dev/null 2>&1; then
   echo "Installing pstack..."
   claude plugin marketplace add cursor/plugins
   claude plugin install pstack@cursor-plugins
+
+  # claude.ai connectors cost tokens on every request and go unused in the CLI.
+  # Set in settings.json, not the shell, so workers started outside zsh get it too.
+  echo "Turning off claude.ai connectors in Claude Code..."
+  settings="$HOME/.claude/settings.json"
+  mkdir -p "$HOME/.claude"
+  [ -f "$settings" ] || echo '{}' > "$settings"
+  jq '.env.ENABLE_CLAUDEAI_MCP_SERVERS = "false"' "$settings" > "$settings.tmp"
+  mv "$settings.tmp" "$settings"
 else
   echo "Skipping pstack: Claude Code is not installed." >&2
 fi
